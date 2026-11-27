@@ -34,7 +34,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
+try:
+    import fcntl  # Unix-only; on Windows the state lock below becomes a no-op
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None
 import hashlib
 import json
 import os
@@ -285,11 +288,13 @@ def _state_lock():
     BASE.mkdir(parents=True, exist_ok=True)
     fd = os.open(BASE / "ambient-browser-tab.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         except Exception:
             pass
         os.close(fd)
