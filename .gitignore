@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+env/
+
+# Logs and local state
+*.log
+.local/
+
+# Secrets (this repo contains none — keep it that way)
+.env
+*.pem
+*.key
+id_rsa*
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/
+*~
