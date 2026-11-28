@@ -1,4 +1,4 @@
-name: ambient_browser
+name: ambient-browser
 version: 1.0.0
 description: "Ambient browser policy + deterministic browser tools for one persistent, logged-in Chrome profile: open/wait/scroll/click_post/read/click/type/back on one managed tab. No model choice, no markdown. NOTE: in Discord sessions the safe worker strips plugin toolsets — use the MCP server instead."
 author: moccalatte

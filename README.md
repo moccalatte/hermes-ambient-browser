@@ -26,7 +26,7 @@ Hermes agent ──MCP (stdio)──> ambient-browser-mcp.py ──CDP──> yo
 - **One profile, always.** The agent never switches profiles and never
   launches a second browser. Same profile every time, so logins and
   context carry over.
-- **Tools that do the work, not prose the model must follow.** Eight
+- **Tools that do the work, not prose the model must follow.** Ten
   small tools (`browser_open`, `browser_wait`, `browser_read` …) with
   simple arguments. The waiting, scrolling, tab cleanup and reply
   extraction all happen in code, so even a weak model gets it right.
@@ -47,6 +47,24 @@ Log in to the sites you need, then leave this Chrome running. That is
 the whole browser setup — the agent will attach to this same Chrome
 every time. (On Windows, add the flags to your Chrome shortcut's target
 instead; on macOS the same flags work from a terminal.)
+
+**One profile, always — this is the rule that matters.** The agent
+must attach to the *same* Chrome profile every time, or your logins
+won't carry over. Two ways to do that:
+
+- **Simplest:** launch your everyday Chrome with the flags above. The
+  agent uses the profile you already live in.
+- **Cleaner (recommended if you share the machine):** give the agent
+  its own persistent profile, with a generic name, and log in once:
+
+```bash
+chrome --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
+  --user-data-dir="$HOME/.config/chrome-ambient"
+```
+
+Either way, never switch profiles and never launch a second Chrome for
+the agent — one profile, always the same one. (On a server, run Chrome
+as a service with the same flags so it survives reboots.)
 
 ### 2. Copy the server
 
@@ -73,8 +91,9 @@ mcp_servers:
 
 On Windows use `command: python` (or `py -3`) and the Windows path to
 the file. Repeat for every profile that should browse. The name
-`ambient_browser` is yours to change, with one rule: it must not equal
-the name of any plugin toolset (see "Why MCP, not a plugin?" below).
+`ambient_browser` is yours to change. (It may share its base name with
+the plugin's toolset `ambient_browser`: Hermes lists MCP servers as
+toolsets named `mcp-<server>`, so the two never collide.)
 
 ### 4. Add the enforcement hook (recommended)
 
@@ -129,10 +148,13 @@ plain Python with no third-party packages — no Node, no npm.
 **The MCP server (`ambient-browser-mcp.py`) — the tools.** It speaks
 MCP over stdio (the standard way Hermes connects helper programs) and
 drives your Chrome through CDP, the Chrome DevTools Protocol — the same
-local control channel developer tools use. It exposes eight tools
+local control channel developer tools use. It exposes ten tools
 (listed below). Every call also tidies tabs: tabs the agent created get
 closed, surplus blank tabs get closed, and your own tabs are never
-touched.
+touched. When the server's use ends, it puts the managed tab back on
+the page it showed before the agent started browsing — unless you have
+used that tab yourself since, in which case it leaves it alone
+(`browser_done` does the same thing on demand).
 
 **The enforcement hook (`browser-enforce.py`) — the steering.** Hermes
 lets you run a small script before every tool call. This one looks at
@@ -143,8 +165,14 @@ tools to use instead. `computer_use` is not touched — it stays
 available as the desktop fallback.
 
 **The plugin (`plugin/`) — included, but not the route.** It contains
-the same eight tools as a Hermes plugin. It is here for hosts where
-plugin toolsets load; read the next section before relying on it.
+the same eight tools as a Hermes plugin (the MCP server adds two
+more: `browser_list_tabs` and `browser_done`). It is here for hosts where
+plugin toolsets load; read the next section before relying on it. To
+install it: copy `plugin/` to `~/.hermes/plugins/ambient-browser/`,
+add `ambient-browser` to the profile's `plugins.enabled` list, and
+restart the gateway. (Its toolset is named `ambient_browser` — use
+that name in `platform_toolsets` if you need the tools on a specific
+platform.)
 
 ### Why MCP, not a plugin?
 
@@ -167,7 +195,7 @@ the catalog. The hook exists to close that gap in code, not in prose.
 
 ## The tools
 
-All eight work on **one managed tab** in your persistent Chrome. A
+All ten work on **one managed tab** in your persistent Chrome. A
 keep-list at `~/.config/browser-tools/keep-tabs.txt` spares matching
 tabs from cleanup.
 
@@ -181,6 +209,8 @@ tabs from cleanup.
 | `browser_click(text)` | Click a button or link by visible text — or by `aria-label` / `title` for icon-only buttons (e.g. Gemini's send button). A disabled button is reported honestly instead of faked as success. |
 | `browser_type(text, submit)` | Type into the first visible text field (or an explicit selector) so React-controlled fields pick it up. `submit=true` presses Enter. After submitting a chat prompt, the answer takes seconds — read again, don't conclude failure from the first read. |
 | `browser_back()` | Go back one page in the managed tab. |
+| `browser_list_tabs()` | List the open page tabs (URL + title each, flagged which one is the agent's managed tab). Read-only. |
+| `browser_done()` | Finish browsing: close tabs the agent created and return the managed tab to the page it showed before this browsing session. Call when the browsing task is done. |
 
 The intended order for a feed task: `browser_open` → `browser_wait`
 until `ready=true` → `browser_read` / `browser_scroll` →

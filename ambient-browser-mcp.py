@@ -18,10 +18,30 @@ Tools (all deterministic, one managed tab in the persistent Chrome via CDP :9222
 - browser_read(): title + URL + body text of the managed tab.
 - browser_click(text): click a button/link by its visible text.
 - browser_back(): go back one page in the managed tab.
+- browser_list_tabs(): read-only list of open page tabs.
+- browser_done(): close own created tabs + restore the managed tab.
 
 Tab hygiene runs inside every tool call: agent-created tabs (recorded in
 STATE) are closed except the managed tab; extra about:blank tabs are
 closed; your own tabs are NEVER touched. Keep-list matches are spared.
+
+Tab hygiene v1.1.0 (28 Nov 2026): the managed tab itself was NEVER closed or
+restored — after every session it sat on the last URL the agent left,
+and when the model never called the MCP at all (e.g. it looped on the
+raw browser tool instead) nothing cleaned up either. So now:
+- first navigation in a process snapshots the tab list + the managed
+  tab's pre-use URL (restore point) into ambient-browser-hygiene.json;
+- every tool call records the managed tab's current URL (last_agent_url);
+- on process exit (stdin closed = end of this server's use) the server
+  restores the managed tab to its restore point — BUT ONLY if the tab
+  still shows last_agent_url, i.e. the user has not touched it since (if the user
+  navigated it, we leave it alone);
+- new tools browser_list_tabs (read-only tab list) and browser_done
+  (explicit end-of-use: close own created tabs + restore, callable by
+  the model AND mirrored by the on_session_end cleanup hook).
+The managed tab itself is never closed (closing Chrome's last page tab
+quits Chrome — see clear-tabs.py, 2026-11-14), the user's tabs are never
+closed (only ids this server created), and keep-list matches are spared.
 
 Transport is pure stdlib: urllib for /json/*, a minimal WebSocket client
 (socket + struct) for CDP Runtime.evaluate / Page.navigate, and newline-
@@ -56,9 +76,10 @@ HOME = Path.home()
 BASE = HOME / ".local" / "share" / "browser-tools"
 LOG = BASE / "ambient-browser-mcp.log"
 STATE_FILE = BASE / "ambient-browser-tab.json"
+HYGIENE_FILE = BASE / "ambient-browser-hygiene.json"
 KEEP_FILE = Path.home() / ".config" / "browser-tools" / "keep-tabs.txt"
 CDP = os.environ.get("BROWSER_CDP_URL", "http://127.0.0.1:9222")
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 KNOWN_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
@@ -373,6 +394,192 @@ def _tidy_tabs() -> int:
         return 0
 
 
+# ------------------------------------------------------- tab hygiene v1.1.0
+# Per-process use record (in memory; the shared HYGIENE_FILE is the audit
+# trail + the handoff to the on_session_end cleanup hook).
+_PROC = {
+    "snapshot_taken": False,
+    "restore_url": None,      # managed tab URL before this process's first navigation
+    "restore_title": None,
+    "navigated": False,       # this process navigated the managed tab at all
+    "created_here": [],       # tab ids this process created (usually just managed)
+}
+
+
+def _load_hygiene() -> dict:
+    try:
+        if HYGIENE_FILE.exists():
+            return json.loads(HYGIENE_FILE.read_text())
+    except Exception:
+        pass
+    return {}
+
+
+def _save_hygiene(rec: dict) -> None:
+    try:
+        BASE.mkdir(parents=True, exist_ok=True)
+        HYGIENE_FILE.write_text(json.dumps(rec))
+    except Exception:
+        pass
+
+
+def _managed_url_from_list(pages: list[dict], managed_id: str | None) -> str | None:
+    for t in pages:
+        if t.get("id") == managed_id:
+            return t.get("url") or None
+    return None
+
+
+def _snapshot_tabs() -> dict:
+    """First navigation in this process: record the pre-use tab list.
+
+    Idempotent per process. Never closes anything. Returns the record
+    (also persisted to HYGIENE_FILE for the cleanup hook + audit).
+    """
+    if _PROC["snapshot_taken"]:
+        return _load_hygiene()
+    _PROC["snapshot_taken"] = True
+    try:
+        with _state_lock():
+            state = _load_state()
+            pages = _list_pages()
+            managed = state.get("managed")
+            restore_url = _managed_url_from_list(pages, managed)
+            rec = {
+                "taken_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "pid": os.getpid(),
+                "managed": managed,
+                "restore_url": restore_url,
+                "restore_title": next(
+                    (t.get("title", "") for t in pages if t.get("id") == managed), ""),
+                "tabs_before": [
+                    {"id": t.get("id"), "url": t.get("url", ""), "title": t.get("title", "")}
+                    for t in pages
+                ],
+                "created_by_agent": list(state.get("created") or []),
+                "last_agent_url": restore_url,
+                "last_agent_at": None,
+                "consumed_at": None,
+            }
+            _save_hygiene(rec)
+        _PROC["restore_url"] = restore_url
+        _PROC["restore_title"] = rec["restore_title"]
+        _log(f"hygiene snapshot {len(rec['tabs_before'])} tabs "
+             f"managed={managed} restore_url={restore_url!r}")
+        return rec
+    except Exception as e:
+        _log(f"hygiene snapshot failed: {e}")
+        return {}
+
+
+def _note_current_url() -> None:
+    """After a tool call: record what URL NAO last left the managed tab on.
+
+    Best-effort, one /json/list GET. This is the user-intervened guard:
+    restore only runs while the tab still shows last_agent_url.
+    """
+    try:
+        with _state_lock():
+            state = _load_state()
+            pages = _list_pages()
+            url = _managed_url_from_list(pages, state.get("managed"))
+            if url:
+                rec = _load_hygiene()
+                rec["last_agent_url"] = url
+                rec["last_agent_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                rec["last_pid"] = os.getpid()
+                _save_hygiene(rec)
+    except Exception:
+        pass
+
+
+def _decide_restore(current_url: str | None, last_agent_url: str | None,
+                    restore_url: str | None) -> str | None:
+    """Pure restore decision. Returns the URL to navigate back to, or None.
+
+    - No restore point -> None (nothing to restore to).
+    - Tab already at the restore point -> None (nothing to do).
+    - Tab no longer shows last_agent_url -> None: the user (or another agent)
+      navigated it after the agent — touching it would yank a tab the user is using.
+    - Otherwise -> restore_url.
+    """
+    if not restore_url:
+        return None
+    if current_url == restore_url:
+        return None
+    if last_agent_url is not None and current_url != last_agent_url:
+        return None
+    return restore_url
+
+
+def _restore_on_exit() -> dict:
+    """End of this server process (stdin closed): close own tabs + restore.
+
+    Only runs if this process actually navigated. Never closes the managed
+    tab itself, never closes the user's tabs (only ids in created_here / the
+    shared created list), never closes a keep-list match, and never closes
+    the last remaining page tab (Chrome quits — clear-tabs.py, 2026-11-14).
+    Returns a summary dict; everything is logged.
+    """
+    out = {"restored": None, "closed": [], "skipped": None}
+    if not _PROC["navigated"]:
+        return out
+    try:
+        with _state_lock():
+            state = _load_state()
+            managed = state.get("managed")
+            pats = _keep_patterns()
+            pages = _list_pages()
+            live = {t.get("id"): t for t in pages}
+            current_url = _managed_url_from_list(pages, managed)
+            rec = _load_hygiene()
+            last_agent = rec.get("last_agent_url")
+            restore_url = _PROC["restore_url"] or rec.get("restore_url")
+            target = _decide_restore(current_url, last_agent, restore_url)
+            if target and managed in live:
+                try:
+                    _cdp_call(live[managed]["webSocketDebuggerUrl"],
+                              "Page.navigate", {"url": target}, timeout=15.0)
+                    out["restored"] = target
+                    _log(f"hygiene restore managed tab -> {target!r} "
+                         f"(was {current_url!r})")
+                except Exception as e:
+                    out["skipped"] = f"navigate failed: {e}"
+                    _log(f"hygiene restore FAILED: {e}")
+            elif restore_url:
+                reason = ("already at restore point" if current_url == restore_url
+                          else "user changed tab since agent use "
+                               f"(now {current_url!r}, last agent {last_agent!r})")
+                out["skipped"] = reason
+                _log(f"hygiene restore skipped: {reason}")
+            else:
+                out["skipped"] = "no restore point (managed tab did not exist pre-use)"
+                _log("hygiene restore skipped: no restore point")
+            # Close tabs THIS process created, except managed / keep-list.
+            # The last-page-tab spare rule: keep at least one page alive.
+            created = set(_PROC["created_here"]) | set(state.get("created") or [])
+            created.discard(managed)
+            n_pages = len([t for t in pages if t.get("type") == "page"])
+            for tid in sorted(created):
+                t = live.get(tid)
+                if t is None:
+                    continue
+                if any(p in (t.get("url") or "") for p in pats):
+                    continue
+                if n_pages - len(out["closed"]) <= 1:
+                    _log(f"hygiene close skipped (last page tab): {tid}")
+                    break
+                if _close_target(tid):
+                    out["closed"].append(t.get("url", tid))
+                    _log(f"hygiene closed own tab {t.get('url', tid)!r}")
+            rec["consumed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _save_hygiene(rec)
+    except Exception as e:
+        _log(f"hygiene restore_on_exit failed: {e}")
+        out["skipped"] = str(e)
+    return out
+
+
 def _navigate_and_wait(tab: dict, url: str, wait_s: float = 8.0) -> dict:
     ws_url = tab.get("webSocketDebuggerUrl")
     _cdp_call(ws_url, "Page.navigate", {"url": url}, timeout=15.0)
@@ -407,8 +614,13 @@ def tool_browser_open(args: dict) -> dict:
         if not url.startswith(("http://", "https://")):
             return _fail("browser_open needs a full http(s) URL")
         _tidy_tabs()
+        _snapshot_tabs()  # hygiene v1.1.0: record pre-use tabs + restore point
         tab = _managed_tab()
+        if tab.get("id") and tab["id"] not in _PROC["created_here"]:
+            _PROC["created_here"].append(tab["id"])
         info = _navigate_and_wait(tab, url)
+        _PROC["navigated"] = True
+        _note_current_url()
         return _ok(url=info["url"], title=info.get("title", ""),
                    note="Opened in the agent's managed tab (the persistent Chrome).")
     except Exception as e:
@@ -492,6 +704,8 @@ def tool_browser_click_post(args: dict) -> dict:
             return _fail(f"browser_click_post: index {index} out of range ({len(links)} posts found)")
         url = links[index]
         info = _navigate_and_wait(tab, url, wait_s=8.0)
+        _PROC["navigated"] = True
+        _note_current_url()
         time.sleep(2.0)
         text = _cdp_eval(ws_url, "document.body ? document.body.innerText.slice(0, 6000) : ''", timeout=10.0) or ""
         return _ok(url=url, title=info.get("title", ""), text=text)
@@ -615,6 +829,45 @@ def tool_browser_back(args: dict) -> dict:
         return _fail(f"browser_back: {e}")
 
 
+def tool_browser_list_tabs(args: dict) -> dict:
+    """Read-only: list Chrome page tabs (id, url, title, managed flag).
+
+    Hygiene v1.1.0. Closes nothing, navigates nothing — the model (or a
+    diagnostic) can see which tabs exist before deciding anything.
+    """
+    try:
+        state = _load_state()
+        managed = state.get("managed")
+        tabs = [{
+            "id": t.get("id"),
+            "url": t.get("url", ""),
+            "title": t.get("title", ""),
+            "managed": t.get("id") == managed,
+        } for t in _list_pages()]
+        return _ok(tabs=tabs, managed=managed, count=len(tabs))
+    except Exception as e:
+        return _fail(f"browser_list_tabs: {e}")
+
+
+def tool_browser_done(args: dict) -> dict:
+    """Explicit end-of-use: close own created tabs + restore managed tab.
+
+    Hygiene v1.1.0. Call this when the browsing task is finished — but
+    you do NOT have to remember: the server runs the same cleanup when
+    its process exits, and the on_session_end hook runs it at turn end.
+    Never closes the user's tabs or the managed tab itself; restore is
+    skipped if the user navigated the tab after the agent (see _decide_restore).
+    """
+    try:
+        _tidy_tabs()
+        out = _restore_on_exit()
+        _PROC["navigated"] = False  # done once; exit-time restore must not repeat
+        return _ok(restored=out.get("restored"), closed=out.get("closed", []),
+                   skipped=out.get("skipped"))
+    except Exception as e:
+        return _fail(f"browser_done: {e}")
+
+
 TOOLS = [
     ("browser_open", tool_browser_open, {
         "type": "object",
@@ -622,7 +875,7 @@ TOOLS = [
             "url": {"type": "string", "description": "Full https URL to open, e.g. https://x.com/home"},
         },
         "required": ["url"],
-    }, "Open a web page in the agent's ONE managed browser tab (the persistent Chrome, already logged in). Use this to open X, Threads, or any page — do NOT use browser_exec or open new tabs yourself. Arguments: url (full https URL, required). Returns the page title and URL after load."),
+    }, "USE THIS FIRST for any web browsing — open a web page in the agent's ONE managed browser tab (the persistent Chrome, already logged in). Use this to open X, Threads, Facebook, or any page — do NOT use browser_exec or browser_cdp, and do not open new tabs yourself. Arguments: url (full https URL, required). Returns the page title and URL after load."),
     ("browser_wait", tool_browser_wait, {
         "type": "object",
         "properties": {
@@ -674,6 +927,16 @@ TOOLS = [
         "properties": {},
         "required": [],
     }, "Go back one page in the managed browser tab — use after browser_click_post to return to the feed. Takes no arguments."),
+    ("browser_list_tabs", tool_browser_list_tabs, {
+        "type": "object",
+        "properties": {},
+        "required": [],
+    }, "List the Chrome page tabs (URL + title each, flagged which one is the agent's managed tab). Read-only: closes nothing, navigates nothing. Use it to see what is open before/after browsing."),
+    ("browser_done", tool_browser_done, {
+        "type": "object",
+        "properties": {},
+        "required": [],
+    }, "Finish browsing: close tabs the agent created and return the managed tab to the page it showed before this browsing session (skipped automatically if the user has used the tab since). Call this when the browsing task is done — cleanup also runs automatically when the browser session ends, so this is a courtesy, not a requirement."),
 ]
 
 _HANDLERS = {name: fn for name, fn, _, _ in TOOLS}
@@ -730,6 +993,8 @@ def _handle(msg: dict):
         _log(f"tools/call {name} {json.dumps(args)[:200]}")
         try:
             out = fn(args)
+            if out.get("ok", True):
+                _note_current_url()  # hygiene v1.1.0: track last NAO URL
             return _result(msg_id, {
                 "content": [{"type": "text", "text": json.dumps(out, ensure_ascii=False)}],
                 "isError": not out.get("ok", True),
@@ -748,23 +1013,32 @@ def _handle(msg: dict):
 
 def main() -> None:
     _log(f"ambient-browser MCP server v{VERSION} starting (stdio)")
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception as e:
+                _log(f"bad JSON on stdin: {e}")
+                continue
+            try:
+                resp = _handle(msg)
+            except Exception as e:
+                _log(f"handler error: {e}")
+                resp = _error(msg.get("id"), -32603, f"Internal error: {e}")
+            if resp is not None:
+                _send(resp)
+    finally:
+        # Hygiene v1.1.0: stdin closed = end of this server's use.
+        # Restore the managed tab / close own tabs (guarded: skipped if
+        # the user touched the tab since, or if this process never navigated).
         try:
-            msg = json.loads(line)
+            _restore_on_exit()
         except Exception as e:
-            _log(f"bad JSON on stdin: {e}")
-            continue
-        try:
-            resp = _handle(msg)
-        except Exception as e:
-            _log(f"handler error: {e}")
-            resp = _error(msg.get("id"), -32603, f"Internal error: {e}")
-        if resp is not None:
-            _send(resp)
-    _log("stdin closed, exiting")
+            _log(f"exit restore failed: {e}")
+        _log("stdin closed, exiting")
 
 
 if __name__ == "__main__":
