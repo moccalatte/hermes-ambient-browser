@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser-mcp.py v1.3.0 — no Chrome needed.
+"""Unit tests for ambient-browser-mcp.py v1.3.1 — no Chrome needed.
 
 CDP is stubbed out (module globals are monkeypatched); the pure
 functions (wall detection, YouTube helpers, restore decision) and the
@@ -125,7 +125,7 @@ check("unknown tool call is an error, not a crash",
       m._handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                  "params": {"name": "browser_nope", "arguments": {}}}
                 )["result"]["isError"] is True)
-check("server version is 1.3.0", m.VERSION == "1.3.0")
+check("server version is 1.3.1", m.VERSION == "1.3.1")
 
 # ------------------------------------------------------- scroll_to_end
 # Scripted metrics: (scrollHeight, articles, body_chars, scrollY, vh).
@@ -463,7 +463,58 @@ check("safe_collect OFF + url -> navigates + collects",
       and "OFF" in r.get("provenance_note", ""))
 m.SAFE_MODE = True  # restore default for the rest of the suite
 
-# browser_read stamps provenance + safe_mode.
+# v1.3.1 (Ronde 2, D41): on Facebook, safe_collect merges group
+# attribution — author becomes the PERSON, group_name/group_slug ride
+# along; non-group posts stay empty (never guessed).
+FB_ITEMS = {"items": [
+    {"author": "Jual Beli iPhone Jabodetabek", "text": "Jual iPhone 13 mulus harga nego tipis sekali",
+     "time": "2026-12-03", "url": "https://www.facebook.com/groups/123/posts/456/",
+     "main": False, "promoted": False},
+    {"author": "Budi Santoso", "text": "Pagi yang cerah untuk ngoding hari ini",
+     "time": "2026-12-03", "url": "https://www.facebook.com/budi/posts/789/",
+     "main": False, "promoted": False},
+]}
+FB_ROWS = {"rows": [
+    {"url": "https://www.facebook.com/groups/123/posts/456/",
+     "text_key": "nayla azzahra|jual iphone 13 mulus harga nego tipis sekali",
+     "author_name": "Nayla Azzahra",
+     "group_name": "Jual Beli iPhone Jabodetabek", "group_slug": "123"},
+    {"url": "https://www.facebook.com/budi/posts/789/",
+     "text_key": "budi santoso|pagi yang cerah untuk ngoding hari ini",
+     "author_name": "Budi Santoso", "group_name": "", "group_slug": ""},
+]}
+
+
+def make_fb_eval():
+    def fake_eval(ws_url, expr, timeout=10.0):
+        if expr is m._REPLIES_JS:
+            return FB_ITEMS
+        if expr is m._FB_GROUP_JS:
+            return FB_ROWS
+        if "location.href" in expr:
+            return "https://www.facebook.com/"
+        if "document.title" in expr:
+            return "Facebook"
+        return None
+    return fake_eval
+
+
+m._cdp_eval = make_fb_eval()
+r = m.tool_browser_safe_collect({"max_items": 50})
+check("safe_collect FB: group post carries group + person author",
+      r.get("ok") and r.get("returned") == 2
+      and r["items"][0].get("group_name") == "Jual Beli iPhone Jabodetabek"
+      and r["items"][0].get("group_slug") == "123"
+      and r["items"][0].get("author_name") == "Nayla Azzahra"
+      and r["items"][0].get("author") == "Nayla Azzahra")
+check("safe_collect FB: non-group post has no group fields",
+      r["items"][1].get("author_name") == "Budi Santoso"
+      and not r["items"][1].get("group_name")
+      and not r["items"][1].get("group_slug"))
+check("safe_collect FB: provenance still live-dom",
+      all(it.get("provenance") == "live-dom" for it in r["items"]))
+
+# browser_read stamps provenance + safe_mode stamped.
 m._cdp_eval = lambda ws, expr, timeout=10.0: (
     "https://x.com/home" if "location.href" in expr else
     "Home / X" if "document.title" in expr else

@@ -157,7 +157,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 # ------------------------------------------------------- safe-scrape (D41)
 # Operational definition (enforced in CODE, not just skill prose):
@@ -1018,6 +1018,102 @@ _REPLIES_JS = """(() => {
     for (const r of roots) push(r);
   }
   return {items: items, scroll_height: document.documentElement.scrollHeight};
+})()"""
+
+# JS for browser_safe_collect on Facebook: group attribution per feed
+# item (Training Camp Ronde 2, D41 — v1.3.1). _REPLIES_JS above is
+# generic (author = first text line, which on FB is often the GROUP
+# name, not the person) and carries no group context at all — so a
+# group post collected from the home feed lost both its group and its
+# real author. This pass uses the SAME DOM signals as the scraper
+# extension's parseFacebookDom (profile_name role, "Actions for this
+# post by X" / "Tindakan untuk postingan oleh X" aria-label,
+# "Hide post from X" aria-label, /groups/<seg> links) and returns one
+# row per mounted feed container, keyed so harvest() can merge it:
+# canonical post URL first, else a normalised text key (author lower +
+# first 80 chars of normalised text — the same content key the
+# extension uses for its fbdom merge). Empty strings when a signal is
+# absent — never guessed. Read-only: no clicks, no navigation.
+_FB_GROUP_JS = """(() => {
+  const rows = [];
+  const seen = new Set();
+  function cleanName(s) {
+    let n = (s || '').trim();
+    n = n.replace(/\\s*(Akun Terverifikasi|Verified [Aa]ccount).*/s, '').trim();
+    n = n.replace(/\\s*[·•]\\s*(Ikuti|Gabung|Follow|Join|Lihat|See)\\s*$/i, '').trim();
+    return n;
+  }
+  function normUrl(u) { return (u || '').split('?')[0].split('#')[0]; }
+  function textKey(author, text) {
+    return (author || '').trim().toLowerCase() + '|' +
+      (text || '').replace(/\\s+/g, ' ').trim().toLowerCase().slice(0, 80);
+  }
+  const containers = [...document.querySelectorAll('[aria-posinset]'),
+    ...document.querySelectorAll('div[data-testid="fbfeed_story"]')];
+  for (const c of containers) {
+    try {
+      const allText = c.textContent || '';
+      if (/sponsored|disponsori|bersponsor/i.test(allText.slice(0, 300))) continue;
+      let profileName = '';
+      const pn = c.querySelector('[data-ad-rendering-role="profile_name"]');
+      if (pn) profileName = cleanName(pn.textContent || '');
+      let name = profileName;
+      if (!name) {
+        const act = c.querySelector('[aria-label^="Actions for this post"]');
+        if (act) {
+          const m = (act.getAttribute('aria-label') || '').match(/by\\s+(.+)$/i);
+          if (m) name = m[1].trim();
+        }
+      }
+      const act2 = c.querySelector('[aria-label^="Actions for this post by "]')
+        || c.querySelector('[aria-label^="Tindakan untuk postingan oleh "]');
+      if (act2) {
+        const al = act2.getAttribute('aria-label') || '';
+        const m = al.match(/oleh\\s+(.+?)(?:\\s+ini)?$/i) || al.match(/by\\s+(.+)$/i);
+        if (m && m[1].trim() && m[1].trim() !== name) name = m[1].trim();
+      }
+      if (name === profileName) {
+        const hide = c.querySelector('[aria-label^="Sembunyikan postingan dari "]')
+          || c.querySelector('[aria-label^="Hide post from "]');
+        if (hide) {
+          const m = (hide.getAttribute('aria-label') || '').match(/(?:dari|from)\\s+(.+)$/i);
+          if (m && m[1].trim() && m[1].trim() !== name) name = m[1].trim();
+        }
+      }
+      let href = '';
+      const anchors = [...c.querySelectorAll('a[href*="/posts/"]'),
+        ...c.querySelectorAll('a[href*="permalink.php"]'),
+        ...c.querySelectorAll('a[href*="story.php"]')];
+      for (const a of anchors) {
+        const h = a.getAttribute('href') || '';
+        if (!h) continue;
+        if (!href) href = h;
+        if (a.getAttribute('aria-label')) { href = h; break; }
+      }
+      let groupSlug = '', groupName = '';
+      const gSegs = [];
+      const gFromHref = href.replace(/^https?:\\/\\/[^/]+/, '').match(/^\\/groups\\/([^/?#]+)\\/posts\\//);
+      if (gFromHref) gSegs.push(gFromHref[1]);
+      c.querySelectorAll('a[href*="/groups/"]').forEach((a) => {
+        const m = (a.getAttribute('href') || '').replace(/^https?:\\/\\/[^/]+/, '').match(/^\\/groups\\/([^/?#]+)/);
+        if (m && m[1]) gSegs.push(m[1]);
+      });
+      let pageSlug = '';
+      const pgm = window.location.pathname.match(/^\\/groups\\/([^/?#]+)/);
+      if (pgm) pageSlug = pgm[1];
+      groupSlug = gSegs[0] || pageSlug || '';
+      const personDiffers = !!name && name !== profileName;
+      if (groupSlug && (gFromHref || pageSlug || personDiffers)) groupName = profileName;
+      const url = href ? normUrl(href.indexOf('http') === 0 ? href : 'https://www.facebook.com' + href) : '';
+      const text = (c.innerText || '').trim();
+      const key = url || textKey(name, text);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      rows.push({url: url, text_key: textKey(name, text),
+        author_name: name, group_name: groupName, group_slug: groupSlug});
+    } catch (e) {}
+  }
+  return {rows: rows};
 })()"""
 
 # JS for browser_locate: find by selector, else by visible text /
@@ -2067,6 +2163,50 @@ def tool_browser_safe_collect(args: dict) -> dict:
                 }
                 order.append(key)
                 new += 1
+            # v1.3.1 (Ronde 2, D41): on Facebook, merge group attribution
+            # from _FB_GROUP_JS into the harvested items. Match by
+            # canonical post URL first; else by the normalised text key
+            # (author + first 80 chars). Only fills fields the generic
+            # pass lacks — author becomes the PERSON's name (the generic
+            # pass takes the first text line, often the group name).
+            # Empty when the page is not Facebook or the row is absent.
+            if "facebook.com" in url:
+                try:
+                    fb = _cdp_eval(ws_url, _FB_GROUP_JS, timeout=10.0) or {}
+                    by_url = {}
+                    by_key = {}
+                    for r in fb.get("rows") or []:
+                        if r.get("url"):
+                            by_url[r["url"]] = r
+                        if r.get("text_key"):
+                            by_key[r["text_key"]] = r
+                    for k, item in seen.items():
+                        row = by_url.get(item.get("url") or "")
+                        if row is None:
+                            tk = ((item.get("author") or "").strip().lower()
+                                  + "|"
+                                  + " ".join((item.get("text") or "").split()).lower()[:80])
+                            # The generic author line may be the group
+                            # name; try both the stored author and the
+                            # row's own author via text-only keying:
+                            # fall back to matching on text alone.
+                            row = by_key.get(tk)
+                            if row is None:
+                                for rk, rv in by_key.items():
+                                    if rk.split("|", 1)[1] and rk.split("|", 1)[1] == tk.split("|", 1)[1]:
+                                        row = rv
+                                        break
+                        if row is None:
+                            continue
+                        if row.get("author_name"):
+                            item["author_name"] = row["author_name"]
+                            item["author"] = row["author_name"]
+                        if row.get("group_name"):
+                            item["group_name"] = row["group_name"]
+                        if row.get("group_slug"):
+                            item["group_slug"] = row["group_slug"]
+                except Exception:
+                    pass
             return new
 
         if force_expand:
@@ -2184,7 +2324,7 @@ TOOLS = [
             "force_expand": {"type": "boolean", "description": "ONLY when safe mode is off: click the page's 'show more' buttons (refused when safe mode is on)"},
         },
         "required": [],
-    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in the managed tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
+    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in the managed tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. On Facebook each item also carries author_name (the PERSON who posted), group_name / group_slug when it is a group post (empty otherwise — never guessed). Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, author_name, group_name, group_slug, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
     ("browser_safe_mode", tool_browser_safe_mode, {
         "type": "object",
         "properties": {
