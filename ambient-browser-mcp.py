@@ -157,7 +157,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 # ------------------------------------------------------- safe-scrape (D41)
 # Operational definition (enforced in CODE, not just skill prose):
@@ -971,8 +971,9 @@ _REPLIES_JS = """(() => {
     }
     return time;
   }
-  function push(root) {
-    const text = (root.innerText || '').trim();
+  function push(root, textOverride, authorOverride) {
+    const fullText = (root.innerText || '').trim();
+    const text = (textOverride || fullText).trim();
     if (!text) return;
     // Prefer the link to THIS page (the post's own timestamp link)
     // over any other post link in the article: a quote post carries
@@ -988,11 +989,11 @@ _REPLIES_JS = """(() => {
     seen.add(key);
     // Promoted posts are injected into X reply lists — flag them, never
     // drop them silently: the mining layer decides what to do with ads.
-    const promoted = text.split('\\n').some(l =>
+    const promoted = fullText.split('\\n').some(l =>
       ['広告', 'Ad', 'Promoted', 'Sponsored', 'Bersponsor', 'Disponsori']
         .includes(l.trim()));
     items.push({
-      author: (text.split('\\n')[0] || '').slice(0, 80),
+      author: ((authorOverride || fullText.split('\\n')[0] || '').slice(0, 80)),
       text: text.slice(0, 1000),
       time: timeOf(root),
       url: url,
@@ -1001,6 +1002,60 @@ _REPLIES_JS = """(() => {
     });
   }
   for (const a of document.querySelectorAll('article')) push(a);
+  // v1.3.2 (Ronde 2, D41): Facebook feed items are NOT <article>
+  // elements and most of them carry NO /posts/ permalink in the mounted
+  // DOM (the same 1-in-10 permalink gap the scraper extension fixed in
+  // V2.14) — so the link-seeded passes above find almost nothing on a
+  // FB home feed (live: browser_wait counted 8 articles, harvest
+  // returned 1 item, the mention notification that happens to have a
+  // permalink). Seed from the feed containers themselves instead
+  // ([aria-posinset] / fbfeed_story, same as the extension's
+  // parseFacebookDom). This runs BEFORE the link-seeded fallback so a
+  // container is harvested with its story_message text (not the raw
+  // container innerText, which is polluted by link-preview chrome —
+  // live: "Facebook Facebook Facebook …" repeated) and the fallback
+  // does not pre-claim it with full text.
+  if (window.location.hostname.indexOf('facebook') !== -1) {
+    document.querySelectorAll('[aria-posinset], div[data-testid="fbfeed_story"]').forEach((c) => {
+      // The post's own message lives in story_message, the same node
+      // _FB_GROUP_JS reads for its text_key, so harvest and merge keys
+      // stay aligned.
+      const sm = c.querySelector('[data-ad-rendering-role="story_message"]');
+      const smText = sm ? (sm.innerText || '').trim() : '';
+      // v1.3.2d: a container with NO story_message and NO profile_name
+      // whose head is dominated by link-preview chrome ("Facebook"
+      // repeated, live: 587-char innerText that is only preview
+      // chrome) is a no-message link card — no post text to harvest,
+      // and pushing it yields a junk "Facebook Facebook …" item with
+      // author "Facebook". Skip it; real message posts always carry
+      // a story_message. A no-message link share is low-value for
+      // mining anyway (nothing to synthesize).
+      const fullHead = (c.innerText || '').slice(0, 300);
+      const fbCount = (fullHead.match(/Facebook/g) || []).length;
+      if (smText.length <= 20 && fbCount >= 4) return;
+      // v1.3.2c: the container's first text line is usually link-preview
+      // chrome ("Facebook" repeated), NOT the author — take the author
+      // from profile_name instead (group name for group posts, person
+      // for person posts; the _FB_GROUP_JS merge corrects group posts
+      // to the person's name). Also makes the merge text-key author
+      // match the row's author for person posts.
+      const pn = c.querySelector('[data-ad-rendering-role="profile_name"]');
+      const pnText = pn ? (pn.textContent || '').trim() : '';
+      push(c, smText.length > 20 ? smText : null, pnText || null);
+    });
+    // The link-seeded fallback can harvest the SAME post via a
+    // different root (different first post link -> different url key),
+    // and the container pass can do the same; dedupe by whitespace-
+    // stripped text signature, keeping the copy that carries a URL.
+    const sigOf = (t) => (t || '').replace(/\\s+/g, '').slice(0, 80);
+    const bySig = new Map();
+    for (const it of items) {
+      const s = sigOf(it.text);
+      const prev = bySig.get(s);
+      if (!prev || (!prev.url && it.url)) bySig.set(s, it);
+    }
+    items.splice(0, items.length, ...bySig.values());
+  }
   if (!items.length) {
     const links = [...document.querySelectorAll(POST_SEL)];
     const roots = new Set();
@@ -1105,7 +1160,20 @@ _FB_GROUP_JS = """(() => {
       const personDiffers = !!name && name !== profileName;
       if (groupSlug && (gFromHref || pageSlug || personDiffers)) groupName = profileName;
       const url = href ? normUrl(href.indexOf('http') === 0 ? href : 'https://www.facebook.com' + href) : '';
-      const text = (c.innerText || '').trim();
+      // v1.3.2: text_key uses the post's story_message text when
+      // present — the SAME source _REPLIES_JS harvests for the item
+      // text — so the text-only fallback merge in harvest() aligns
+      // (the raw container innerText starts with the group name +
+      // timestamp and is polluted by link-preview chrome, which the
+      // harvest no longer emits).
+      const sm = c.querySelector('[data-ad-rendering-role="story_message"]');
+      const smText = sm ? (sm.innerText || '').trim() : '';
+      // v1.3.2d: same junk guard as _REPLIES_JS — a no-message link
+      // card (no story_message, head dominated by "Facebook" preview
+      // chrome) yields no harvestable item, so it gets no row either.
+      const head300 = (c.innerText || '').slice(0, 300);
+      if (smText.length <= 20 && (head300.match(/Facebook/g) || []).length >= 4) continue;
+      const text = smText.length > 20 ? smText : (c.innerText || '').trim();
       const key = url || textKey(name, text);
       if (!key || seen.has(key)) continue;
       seen.add(key);
