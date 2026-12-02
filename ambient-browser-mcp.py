@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import re
 try:
     import fcntl  # Unix-only; on Windows the state lock below becomes a no-op
 except ImportError:  # pragma: no cover - Windows
@@ -79,7 +80,23 @@ STATE_FILE = BASE / "ambient-browser-tab.json"
 HYGIENE_FILE = BASE / "ambient-browser-hygiene.json"
 KEEP_FILE = Path.home() / ".config" / "browser-tools" / "keep-tabs.txt"
 CDP = os.environ.get("BROWSER_CDP_URL", "http://127.0.0.1:9222")
-VERSION = "1.1.0"
+VERSION = "1.1.1"
+
+# Ronde 5 (S8/Threads, 28 Nov 2026): semua tool MCP bersifat deferred —
+# hanya bisa dipanggil lewat bridge `tool_call`. Panggilan LANGSUNG
+# dengan nama mcp__ambient_browser__... dijawab Hermes "does not exist"
+# (terbukti ronde 4: s8b/threads-a gagal total karenanya). tool_search
+# mengiklankan nama lengkap tool MCP sehingga model terpancing memanggil
+# langsung. Prefix ini ditambahkan ke SEMUA deskripsi di tools/list agar
+# model memilih bridge sejak awal. Perubahan deskripsi saja (tanpa ubah
+# perilaku tool) — aktif SETELAH proses MCP di-respawn (restart gateway
+# oleh koordinator); proses MCP yang sedang jalan tetap memakai v1.1.0.
+VIA_TOOL_CALL = (
+    "[CALL ONLY VIA tool_call — never call mcp__ambient_browser__... "
+    "directly; a direct call fails with 'does not exist'. Call tool_call "
+    "with calls=[{\"name\": \"mcp__ambient_browser__<tool>\", "
+    "\"arguments\": {...}}].] "
+)
 
 KNOWN_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 
@@ -594,7 +611,89 @@ def _navigate_and_wait(tab: dict, url: str, wait_s: float = 8.0) -> dict:
                 break
         except Exception:
             pass
-    return {"url": url, "title": title}
+    # Ronde 11 (S7): laporkan URL AKHIR, bukan URL yang diminta.
+    # youtube.com/feed/trending dialihkan YouTube ke https://www.youtube.com/
+    # (terbukti live 29 Nov 2026: open mengembalikan judul "Beranda -
+    # YouTube", location akhir youtube.com/) — mengembalikan URL yang
+    # diminta membuat model percaya ia sedang membaca halaman trending,
+    # padahal yang dibaca adalah Beranda. Judul juga dibaca ulang di
+    # akhir agar konsisten dengan URL akhir.
+    try:
+        final_url = _cdp_eval(ws_url, "window.location.href",
+                              timeout=5.0) or url
+    except Exception:
+        final_url = url
+    try:
+        final_title = _cdp_eval(ws_url, "document.title",
+                                timeout=5.0) or title
+    except Exception:
+        final_title = title
+    return {"url": final_url, "requested_url": url, "title": final_title,
+            "redirected": final_url.rstrip("/") != url.rstrip("/")}
+
+
+def dedupe_titles(titles):
+    """Judul video unik, urutan tampil dipertahankan. Pure."""
+    seen = set()
+    out = []
+    for t in titles or []:
+        t = (t or "").strip()
+        if not t or t in seen:
+            continue
+        # Durasi ("1.00.30", "15.23") dan label UI bukan judul.
+        if re.fullmatch(r"\d{1,2}[.:]\d{2}([.:]\d{2})?", t):
+            continue
+        seen.add(t)
+        out.append(t)
+    return out
+
+
+def is_youtube_home_url(url):
+    """True bila URL adalah halaman feed YouTube (Beranda / trending
+    yang dialihkan) — bukan halaman video / search / channel. Pure."""
+    try:
+        p = urllib.parse.urlparse(url or "")
+    except Exception:
+        return False
+    if not p.netloc.endswith("youtube.com"):
+        return False
+    return p.path.rstrip("/") in ("", "/feed/trending", "/feed/explore")
+
+
+def youtube_titles_block(titles, url):
+    """Blok terstruktur judul video untuk di-prepend ke browser_read.
+    Pure. Kosong bila tidak ada judul."""
+    items = dedupe_titles(titles)
+    if not items:
+        return ""
+    lines = [
+        "VIDEO TITLES ON THIS PAGE (in the order they appear):",
+        ("NOTE: YouTube redirects /feed/trending to the home page "
+         "(Beranda) in this session — there is no separate trending "
+         "ranking on this page. The titles below are the videos shown "
+         "on the home page, in display order, NOT an official trending "
+         "ranking. Answer from these titles and say plainly that they "
+         "come from the home page."),
+    ]
+    lines += [f"{i + 1}. {t}" for i, t in enumerate(items[:12])]
+    return "\n".join(lines)
+
+
+_YT_TITLES_JS = """(() => {
+  const out = [];
+  for (const a of document.querySelectorAll('a#video-title[title]')) {
+    out.push(a.getAttribute('title').trim());
+    if (out.length >= 12) return out;
+  }
+  if (out.length < 3) {
+    for (const a of document.querySelectorAll('a[href*="/watch?"]')) {
+      const t = (a.getAttribute('title') || a.textContent || '').trim();
+      if (t.length > 15) out.push(t);
+      if (out.length >= 12) break;
+    }
+  }
+  return out;
+})()"""
 
 
 # ------------------------------------------------------------------- tools
@@ -621,8 +720,15 @@ def tool_browser_open(args: dict) -> dict:
         info = _navigate_and_wait(tab, url)
         _PROC["navigated"] = True
         _note_current_url()
+        note = ("Opened in the agent's managed tab (the persistent "
+                "Chrome).")
+        if info.get("redirected"):
+            note += (f" NOTE: the requested URL redirected to "
+                     f"{info['url']} — answer from the page actually "
+                     f"loaded, not from the requested URL.")
         return _ok(url=info["url"], title=info.get("title", ""),
-                   note="Opened in the agent's managed tab (the persistent Chrome).")
+                   requested_url=info.get("requested_url", url),
+                   redirected=bool(info.get("redirected")), note=note)
     except Exception as e:
         return _fail(f"browser_open: {e}")
 
@@ -724,6 +830,21 @@ def tool_browser_read(args: dict) -> dict:
         url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
         title = _cdp_eval(ws_url, "document.title", timeout=5.0) or ""
         text = _cdp_eval(ws_url, "document.body ? document.body.innerText : ''", timeout=10.0) or ""
+        # Ronde 11 (S7): di halaman feed YouTube, prepend daftar judul
+        # video terstruktur dari DOM. innerText mentah mencampur
+        # navigasi/iklan/durasi sehingga model berputar mencari
+        # "trending" yang tidak ada (r10 Discord 0/2) — padahal judul
+        # ADA di halaman (48 link /watch? terukur live 29 Nov).
+        # Hanya untuk halaman feed (Beranda/trending); halaman video /
+        # search / channel tidak disentuh.
+        if is_youtube_home_url(url):
+            try:
+                titles = _cdp_eval(ws_url, _YT_TITLES_JS, timeout=10.0)
+            except Exception:
+                titles = []
+            block = youtube_titles_block(titles, url)
+            if block:
+                text = block + "\n\n" + text
         return _ok(url=url, title=title, text=text[:max_chars])
     except Exception as e:
         return _fail(f"browser_read: {e}")
@@ -975,7 +1096,7 @@ def _handle(msg: dict):
     if method == "tools/list":
         tools = [{
             "name": name,
-            "description": desc,
+            "description": VIA_TOOL_CALL + desc,
             "inputSchema": schema,
         } for name, _, schema, desc in TOOLS]
         return _result(msg_id, {"tools": tools})
