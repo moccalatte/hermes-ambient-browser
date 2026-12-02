@@ -13,13 +13,69 @@ Tools (all deterministic, one managed tab in the persistent Chrome via CDP :9222
 - browser_wait(selector, timeout_s): poll until content appears (X's feed
   needs ~15 s after load; reading instantly returns 0 articles).
 - browser_scroll(times): scroll the managed tab, report article count.
+- browser_scroll_to_end(max_scrolls, stall_rounds): scroll until the page
+  stops growing (feed exhausted) or the scroll budget runs out.
 - browser_click_post(index): open a feed post's detail page (navigates to
   the post URL — no synthetic click, works on background tabs) + replies.
 - browser_read(): title + URL + body text of the managed tab.
+- browser_read_replies(max_replies, expand_rounds): structured replies on
+  a post detail page — expands "show more replies", scrolls, dedupes.
 - browser_click(text): click a button/link by its visible text.
+- browser_locate(text, selector): screen coordinates of an element (the
+  bridge to OS-level human-input clicks — read-only, clicks nothing).
+- browser_screenshot(): PNG of the managed tab for the vision step.
 - browser_back(): go back one page in the managed tab.
 - browser_list_tabs(): read-only list of open page tabs.
 - browser_done(): close own created tabs + restore the managed tab.
+- browser_point(selector): screen X Y of an element (CDP read +
+  window-offset correction — never raw getBoundingClientRect).
+- browser_screenshot(): one ffmpeg x11grab frame, saved to a file
+  for the vision tool.
+- browser_human_click(selector|x,y) / browser_human_scroll /
+  browser_human_type: PHYSICAL OS-level input via human_input.py
+  (Bezier mouse, wheel bursts, Gaussian typing, 120 s lock) — the
+  rung that passes bot-entropy checks CDP injection fails.
+- browser_key(key): one keyboard key (Tab/Escape/Page_Down/...).
+- browser_safe_collect(max_items, scroll_rounds): SAFE-SCRAPE collect
+  (D41, v1.3.0) — feed items / replies ONLY from the live DOM already
+  rendered in the managed tab: scroll-only, no clicks, no navigation
+  while safe mode is on; every item stamped provenance "live-dom".
+  A `url` argument or `force_expand=true` is refused while safe mode
+  is on. Safe mode defaults ON (env BROWSER_SAFE_SCRAPE).
+- browser_safe_mode(set): report / flip safe mode for this process.
+
+Human-input decision (D36, Builder 2): human-input is wrapped as MCP
+tools, NOT called as a shell script by the agent. Reason: Discord
+sessions run in Hermes' safe worker, which strips plugin toolsets
+but connects MCP servers — MCP reaches the agent in every session,
+and the coordinate mapping (CDP read -> screen point) stays
+deterministic server-side instead of model-generated. The shell path
+(human_input.py directly, --dry-run first) remains as fallback when
+the MCP server itself is down; see skills/mayo-browser/SKILL.md.
+
+Guards v1.2.0 (deterministic, server-side): navigation to DM/message
+URLs is refused (browser_open / browser_click_post) on all six
+platforms; every human action is appended to
+browser-human-actions.jsonl; human actions are rate-limited (30 per
+10 min) and 3 identical failures in a row block that exact call.
+
+Wall detection (v1.2.0): browser_open / browser_read / browser_wait report
+a `wall` field (none/login/captcha/challenge/rate_limit/error) when the
+page shows a login wall, captcha, or error INSTEAD of content — so the
+model reports the block honestly instead of inventing feed content.
+A wall is only flagged when no article/feed content loaded at all.
+
+Safe-scrape (v1.3.0, D41): safe mode is ON by default
+(BROWSER_SAFE_SCRAPE=1). Content may only come from the DOM already
+rendered in the managed tab — no direct HTTP fetch (no such tool
+exists), no synthetic JS (no generic eval tool exists; all JS is fixed
+server-side strings), no navigate-to-extract (browser_safe_collect
+refuses a `url` argument while safe), no reading other tabs, no clicks
+to force-load hidden content (safe_collect is scroll-only).
+browser_read / browser_read_replies / browser_safe_collect stamp
+provenance "live-dom" + safe_mode on every content result; the mining
+layer (mayo-mining collect, require_dom_provenance) can demand that
+stamp before storing a batch.
 
 Tab hygiene runs inside every tool call: agent-created tabs (recorded in
 STATE) are closed except the managed tab; extra about:blank tabs are
@@ -65,6 +121,7 @@ import os
 import secrets
 import socket
 import struct
+import subprocess
 import sys
 import time
 import urllib.error
@@ -80,7 +137,76 @@ STATE_FILE = BASE / "ambient-browser-tab.json"
 HYGIENE_FILE = BASE / "ambient-browser-hygiene.json"
 KEEP_FILE = Path.home() / ".config" / "browser-tools" / "keep-tabs.txt"
 CDP = os.environ.get("BROWSER_CDP_URL", "http://127.0.0.1:9222")
-VERSION = "1.1.1"
+HUMAN_INPUT = Path(os.environ.get(
+    "BROWSER_HUMAN_INPUT", str(HOME / ".local" / "share" / "browser-tools" / "human_input.py")))
+CDP_POINT = Path(os.environ.get(
+    "BROWSER_CDP_POINT", str(HOME / ".local" / "share" / "browser-tools" / "cdp_point.py")))
+SCREENSHOT_DIR = BASE / "screenshots"
+HUMAN_LEDGER = BASE / "browser-human-actions.jsonl"
+HUMAN_RATE_LIMIT_N = 30        # max human actions ...
+HUMAN_RATE_LIMIT_WINDOW_S = 600  # ... per 10 minutes (rolling)
+HUMAN_BREAKER_AFTER = 3        # identical failures in a row block that call
+# DM / message destinations: navigation here is refused outright.
+# Backstop only — the skill (mayo-browser) carries the full per-platform
+# table; the server can only classify navigations, not typed comments.
+BLOCKED_NAV_PATTERNS = (
+    r"(^|\.)(x\.com|twitter\.com)/messages",
+    r"(^|\.)facebook\.com/messages",
+    r"(^|\.)instagram\.com/direct",
+    r"(^|\.)linkedin\.com/messaging",
+    r"(^|\.)reddit\.com/message",
+    r"(^|\.)threads\.com/.*/messages",
+)
+VERSION = "1.3.0"
+
+# ------------------------------------------------------- safe-scrape (D41)
+# Operational definition (enforced in CODE, not just skill prose):
+#   ALLOWED (safe mode ON): reading the DOM already rendered in the
+#   managed tab; scrolling the browser itself performs (window.scrollBy
+#   / physical wheel) so the site loads more on its own; reading
+#   replies that are already loaded; reading title / URL / counts.
+#   FORBIDDEN in safe mode:
+#     F1  HTTP fetch directly to a content URL outside the browser —
+#         enforced by construction: this server has NO tool that fetches
+#         a content URL. The only network calls are CDP loopback
+#         /json/* (tab list / new / close). Any "fetch this URL" request
+#         has no tool to land on.
+#     F2  Synthetic/arbitrary JS evaluation — enforced by construction:
+#         there is no generic eval tool. Every Runtime.evaluate call in
+#         this file uses a FIXED server-side JS string; the model never
+#         supplies code.
+#     F3  Forced navigation to dig up content that is not displayed —
+#         browser_safe_collect NEVER navigates while safe mode is on; a
+#         `url` argument is refused outright (open the page first with
+#         browser_open, then collect from the tab).
+#     F4  Reading other tabs / the user's tabs — only the managed tab is
+#         ever read; _tidy_tabs closes agent tabs but never reads them.
+#     F5  Synthetic clicks to force-load hidden content — safe_collect
+#         never clicks; it only scrolls and reads what is rendered.
+#         (browser_read_replies keeps its expand-button behaviour, but
+#         it is NOT the safe-collect path and its output is stamped
+#         with its own provenance note.)
+#   Provenance: every content result carries provenance "live-dom" +
+#   the page URL + collected_at, so the mining layer can tell DOM-read
+#   content from anything else. Safe mode is ON by default
+#   (BROWSER_SAFE_SCRAPE=1); set BROWSER_SAFE_SCRAPE=0 to turn it off
+#   (persistent switch, needs a server respawn), or flip it for the
+#   running process with browser_safe_mode (logged, not persisted).
+def _safe_mode_from_env(env=None) -> bool:
+    """Pure: True unless the env explicitly disables safe mode."""
+    raw = (env if env is not None else os.environ).get(
+        "BROWSER_SAFE_SCRAPE", "1")
+    return str(raw).strip().lower() not in ("0", "false", "no", "off")
+
+
+SAFE_MODE = _safe_mode_from_env()
+_SAFE_MODE_SOURCE = "env BROWSER_SAFE_SCRAPE"
+
+
+def _safe_provenance() -> dict:
+    """Provenance stamp for content results. Pure read of the mode."""
+    return {"provenance": "live-dom",
+            "safe_mode": bool(SAFE_MODE)}
 
 # Ronde 5 (S8/Threads, 28 Nov 2026): semua tool MCP bersifat deferred —
 # hanya bisa dipanggil lewat bridge `tool_call`. Panggilan LANGSUNG
@@ -696,6 +822,251 @@ _YT_TITLES_JS = """(() => {
 })()"""
 
 
+# ------------------------------------------------------- wall detection
+# v1.2.0: a page that shows a login wall / captcha / error INSTEAD of
+# content must be reported as such — never mistaken for an empty feed.
+# Only fires when NO article/feed content loaded (article_count == 0):
+# a live feed page can contain a "Log in" button in its header without
+# being a wall. Pure function — unit-testable without Chrome.
+_WALL_MARKERS = {
+    "captcha": (
+        "captcha", "i'm not a robot", "i am not a robot",
+        "verify you are human", "verify you're human",
+        "please verify you are human", "are you a robot",
+        "human verification", "recaptcha", "hcaptcha",
+    ),
+    "login": (
+        "log in to x", "login to x", "log in to twitter",
+        "log in to continue", "login to continue",
+        "sign in to continue", "sign in to x",
+        "xにログイン", "ログインして",
+    ),
+    "challenge": (
+        "attention required", "checking your browser",
+        "verifying you are human", "please wait while we verify",
+    ),
+    "rate_limit": (
+        "rate limit exceeded", "too many requests",
+        "you are being rate limited",
+    ),
+    "error": (
+        "something went wrong",
+    ),
+}
+
+_WALL_HINTS = {
+    "captcha": "Bot/captcha challenge on this page — do not keep retrying clicks; report it to the user.",
+    "login": "Login wall: the page asks to log in instead of showing content — do not report feed content; the session may have expired, tell the user.",
+    "challenge": "Browser challenge interstitial (e.g. Cloudflare) — wait and read again; if it persists, report it.",
+    "rate_limit": "Rate limit — back off and retry later; do not hammer the page.",
+    "error": "The page shows an error instead of content — read again after a wait; if it persists, report it.",
+}
+
+
+def _detect_wall(title, text, article_count):
+    """Classify a wall from page text. Returns (wall, hint).
+
+    wall is one of none/login/captcha/challenge/rate_limit/error.
+    """
+    if article_count and article_count > 0:
+        return "none", ""
+    hay = ((title or "") + "\n" + (text or "")[:2000]).lower()
+    for kind, markers in _WALL_MARKERS.items():
+        for m in markers:
+            if m in hay:
+                return kind, _WALL_HINTS[kind]
+    return "none", ""
+
+
+def _page_probe(ws_url):
+    """One eval: title + article count + text head (for wall detection)."""
+    try:
+        title = _cdp_eval(ws_url, "document.title", timeout=5.0) or ""
+    except Exception:
+        title = ""
+    try:
+        count = int(_cdp_eval(
+            ws_url,
+            "document.querySelectorAll('article, div[role=\"article\"]').length",
+            timeout=5.0) or 0)
+    except Exception:
+        count = 0
+    try:
+        head = _cdp_eval(
+            ws_url,
+            "document.body ? document.body.innerText.slice(0, 2000) : ''",
+            timeout=5.0) or ""
+    except Exception:
+        head = ""
+    return title, count, head
+
+
+# JS for browser_read_replies: expand "show more replies" buttons
+# (EN + JA — Dre's X UI is Japanese — + ID) and scroll to load more.
+# Scroll/click here are the same deterministic CDP interaction the
+# existing browser_scroll / browser_click already do; the physical
+# human-input path remains the fallback when a site resists CDP input.
+_EXPAND_REPLIES_JS = """(() => {
+  const labels = ['show more replies', 'view more replies', 'show more',
+    'load more', 'view more', 'show replies', 'さらに表示',
+    '返信をさらに表示', '返信をもっと見る', 'もっと見る',
+    'tampilkan balasan', 'tampilkan balasan lainnya',
+    'lihat balasan lainnya', 'muat lebih banyak'];
+  const btns = [...document.querySelectorAll('button, a, [role="button"]')];
+  let clicked = 0;
+  for (const b of btns) {
+    if (clicked >= 5) break;
+    const t = ((b.innerText || '') + ' ' +
+               (b.getAttribute('aria-label') || '')).trim().toLowerCase();
+    if (!t) continue;
+    if (labels.some(l => t.includes(l))) {
+      if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+      b.click();
+      clicked++;
+    }
+  }
+  window.scrollTo(0, document.documentElement.scrollHeight);
+  return clicked;
+})()"""
+
+# JS for browser_read_replies: structured per-article extraction.
+# Language-independent (DOM structure, not UI text): each <article> is
+# one post/reply — author is its first line, time is <time datetime>
+# or the timestamp link's text, url is its post link. The first item
+# whose link equals the page URL is the main post (main=true).
+# Threads (and some Facebook layouts) use NO <article> elements: when
+# the article pass finds nothing, fall back to walking up from each
+# post link to the innermost ancestor holding exactly ONE distinct post
+# URL and substantial text. Class names on those pages are generated
+# and unstable, so the rule is structural only (verified live on a
+# Threads post page, 2026-12-03: 0 articles, 4 structural roots).
+_REPLIES_JS = """(() => {
+  const pageUrl = window.location.href.split('?')[0];
+  const POST_SEL = 'a[href*="/status/"], a[href*="/post/"], a[href*="/comments/"], a[href*="/posts/"]';
+  const items = [];
+  const seen = new Set();
+  function normUrl(u) {
+    // X appends suffixes to some post links (/analytics, /photo/1);
+    // strip them so the URL is canonical (and the main post compares
+    // equal to the page URL).
+    return (u || '').split('?')[0].replace(/(\\/status\\/\\d+)\\/.*$/, '$1');
+  }
+  function timeOf(root) {
+    const t = root.querySelector('time');
+    let time = t ? (t.getAttribute('datetime') || t.textContent || '') : '';
+    if (!time) {
+      // X renders no <time> element in this session — the timestamp is
+      // the text of the post link itself ("6時間", "2h", "18:11 ·
+      // 2026年12月2日"). Prefer a link whose text holds a digit, so a
+      // "Thread" header link (no digit) is never mistaken for the time.
+      const cands = [...root.querySelectorAll('a')].filter(l => {
+        const h = l.getAttribute('href') || '';
+        return /\\/status\\/\\d+$/.test(h) || /\\/post\\/[^\\/]+$/.test(h);
+      });
+      const tl = cands.find(l => {
+        const tt = (l.textContent || '').trim();
+        return tt && tt.length <= 40 && /\\d/.test(tt);
+      });
+      if (tl) time = (tl.textContent || '').trim();
+    }
+    return time;
+  }
+  function push(root) {
+    const text = (root.innerText || '').trim();
+    if (!text) return;
+    // Prefer the link to THIS page (the post's own timestamp link)
+    // over any other post link in the article: a quote post carries
+    // the QUOTED post's link first in DOM order, and taking it would
+    // mislabel the main post's URL (and main=false) — verified live
+    // 2026-12-03 on a quote post with 5 status links in one article.
+    const links = [...root.querySelectorAll(POST_SEL)];
+    const link = links.find(l => normUrl(l.href) === pageUrl)
+      || links[0] || null;
+    const url = normUrl(link ? link.href : '');
+    const key = url || text.slice(0, 120);
+    if (seen.has(key)) return;
+    seen.add(key);
+    // Promoted posts are injected into X reply lists — flag them, never
+    // drop them silently: the mining layer decides what to do with ads.
+    const promoted = text.split('\\n').some(l =>
+      ['広告', 'Ad', 'Promoted', 'Sponsored', 'Bersponsor', 'Disponsori']
+        .includes(l.trim()));
+    items.push({
+      author: (text.split('\\n')[0] || '').slice(0, 80),
+      text: text.slice(0, 1000),
+      time: timeOf(root),
+      url: url,
+      main: !!url && url === pageUrl,
+      promoted: promoted,
+    });
+  }
+  for (const a of document.querySelectorAll('article')) push(a);
+  if (!items.length) {
+    const links = [...document.querySelectorAll(POST_SEL)];
+    const roots = new Set();
+    for (const l of links) {
+      let el = l.parentElement;
+      for (let d = 0; d < 8 && el && el !== document.body; d++) {
+        const urls = new Set([...el.querySelectorAll(POST_SEL)]
+          .map(x => normUrl(x.href)));
+        urls.delete('');
+        const txt = (el.innerText || '').trim().length;
+        if (urls.size === 1 && txt > 80) { roots.add(el); break; }
+        el = el.parentElement;
+      }
+    }
+    for (const r of roots) push(r);
+  }
+  return {items: items, scroll_height: document.documentElement.scrollHeight};
+})()"""
+
+# JS for browser_locate: find by selector, else by visible text /
+# aria-label (same matching as browser_click), and convert the viewport
+# rect to SCREEN coordinates with the cdp_point.py formula
+# (window offset + half the horizontal chrome, full vertical chrome).
+# Read-only: locates, never clicks.
+_LOCATE_JS = """(() => {
+  const sel = %s;
+  const needle = %s.toLowerCase();
+  let el = sel ? document.querySelector(sel) : null;
+  if (!el && needle) {
+    const els = [...document.querySelectorAll(
+      'button, a, [role="button"], input, textarea, [contenteditable="true"]')];
+    el = els.find(e => {
+      const hay = ((e.innerText || e.textContent || '') + ' ' +
+        (e.getAttribute('aria-label') || '') + ' ' +
+        (e.getAttribute('title') || '') + ' ' +
+        (e.getAttribute('placeholder') || '')).toLowerCase();
+      return hay.includes(needle);
+    }) || null;
+  }
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const ox = window.screenX + (window.outerWidth - window.innerWidth) / 2;
+  const oy = window.screenY + (window.outerHeight - window.innerHeight);
+  const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
+  return {
+    x: Math.round(ox + cx), y: Math.round(oy + cy),
+    width: Math.round(r.width), height: Math.round(r.height),
+    viewport_x: Math.round(cx), viewport_y: Math.round(cy),
+    in_viewport: cx >= 0 && cy >= 0 &&
+      cx <= window.innerWidth && cy <= window.innerHeight,
+    matched: ((el.innerText || el.textContent || '') ||
+      el.getAttribute('aria-label') || el.getAttribute('placeholder') ||
+      '').trim().slice(0, 120),
+    tag: el.tagName,
+  };
+})()"""
+
+# JS for browser_scroll_to_end: one metric snapshot per scroll.
+_SCROLL_METRICS_JS = """({
+  h: document.documentElement.scrollHeight,
+  a: document.querySelectorAll('article, div[role="article"]').length,
+  b: document.body ? document.body.innerText.length : 0,
+  y: window.scrollY, vh: window.innerHeight
+})"""
+
+
 # ------------------------------------------------------------------- tools
 def _ok(**fields) -> dict:
     out = {"ok": True}
@@ -712,6 +1083,9 @@ def tool_browser_open(args: dict) -> dict:
         url = (args or {}).get("url", "")
         if not url.startswith(("http://", "https://")):
             return _fail("browser_open needs a full http(s) URL")
+        blocked = _blocked_nav_reason(url)
+        if blocked:
+            return _fail(blocked)
         _tidy_tabs()
         _snapshot_tabs()  # hygiene v1.1.0: record pre-use tabs + restore point
         tab = _managed_tab()
@@ -726,9 +1100,19 @@ def tool_browser_open(args: dict) -> dict:
             note += (f" NOTE: the requested URL redirected to "
                      f"{info['url']} — answer from the page actually "
                      f"loaded, not from the requested URL.")
+        # v1.2.0: report a login/captcha wall honestly instead of
+        # letting the model mistake it for an empty feed.
+        wall, wall_hint = "none", ""
+        try:
+            ptitle, pcount, phead = _page_probe(tab.get("webSocketDebuggerUrl"))
+            wall, wall_hint = _detect_wall(
+                ptitle or info.get("title", ""), phead, pcount)
+        except Exception:
+            pass
         return _ok(url=info["url"], title=info.get("title", ""),
                    requested_url=info.get("requested_url", url),
-                   redirected=bool(info.get("redirected")), note=note)
+                   redirected=bool(info.get("redirected")),
+                   wall=wall, wall_hint=wall_hint, note=note)
     except Exception as e:
         return _fail(f"browser_open: {e}")
 
@@ -754,8 +1138,23 @@ def tool_browser_wait(args: dict) -> dict:
             if count > 0:
                 break
             time.sleep(1.0)
+        # v1.2.0: 0 matches after the full wait usually means a wall, a
+        # dead page, or a wrong selector — say which one it is.
+        wall, wall_hint = "none", ""
+        if count == 0:
+            try:
+                ptitle, pcount, phead = _page_probe(ws_url)
+                wall, wall_hint = _detect_wall(ptitle, phead, pcount)
+                if wall == "none":
+                    wall_hint = ("No content matched and no login/captcha "
+                                 "wall was detected — the selector may be "
+                                 "wrong for this page, or the page loads "
+                                 "slowly; try another selector.")
+            except Exception:
+                pass
         return _ok(selector=selector, count=count,
-                   waited_s=round(time.time() - started, 1), ready=count > 0)
+                   waited_s=round(time.time() - started, 1), ready=count > 0,
+                   wall=wall, wall_hint=wall_hint)
     except Exception as e:
         return _fail(f"browser_wait: {e}")
 
@@ -778,6 +1177,61 @@ def tool_browser_scroll(args: dict) -> dict:
         return _ok(scrolled=times, articles=int(count or 0), body_chars=int(body_len or 0))
     except Exception as e:
         return _fail(f"browser_scroll: {e}")
+
+
+def tool_browser_scroll_to_end(args: dict) -> dict:
+    """Scroll until the page stops growing or the budget runs out.
+
+    v1.2.0. A fixed-count scroll cannot tell an exhausted feed from a
+    still-loading one — the model then scrolls forever (runaway) or
+    stops early and misses content. This tool stops deterministically:
+    reached_end=true when the page is at the bottom AND nothing grew,
+    or when nothing grew for `stall_rounds` consecutive scrolls.
+    Bounded by max_scrolls either way — it always terminates.
+    """
+    try:
+        a = args or {}
+        max_scrolls = int(a.get("max_scrolls") or 20)
+        max_scrolls = max(1, min(max_scrolls, 40))
+        stall_rounds = int(a.get("stall_rounds") or 3)
+        stall_rounds = max(1, min(stall_rounds, 5))
+        pause = float(a.get("pause_s") or 1.5)
+        pause = max(0.5, min(pause, 5.0))
+        _tidy_tabs()
+        tab = _managed_tab()
+        ws_url = tab.get("webSocketDebuggerUrl")
+
+        def metrics():
+            m = _cdp_eval(ws_url, _SCROLL_METRICS_JS, timeout=5.0) or {}
+            return (int(m.get("h") or 0), int(m.get("a") or 0),
+                    int(m.get("b") or 0), int(m.get("y") or 0),
+                    int(m.get("vh") or 0))
+
+        prev = metrics()
+        scrolled = 0
+        stall = 0
+        reached_end = False
+        # A short page is already at the bottom before any scroll.
+        if prev[0] > 0 and prev[3] + prev[4] >= prev[0] - 2:
+            reached_end = True
+        while scrolled < max_scrolls and not reached_end:
+            _cdp_eval(ws_url, "window.scrollBy(0, window.innerHeight)",
+                      timeout=5.0)
+            time.sleep(pause)
+            scrolled += 1
+            cur = metrics()
+            grew = (cur[0] > prev[0] or cur[1] > prev[1]
+                    or cur[2] > prev[2])
+            stall = 0 if grew else stall + 1
+            at_bottom = cur[0] > 0 and cur[3] + cur[4] >= cur[0] - 2
+            if (at_bottom and stall >= 1) or stall >= stall_rounds:
+                reached_end = True
+            prev = cur
+        return _ok(scrolled=scrolled, reached_end=reached_end,
+                   articles=int(prev[1]), body_chars=int(prev[2]),
+                   scroll_height=int(prev[0]), stalled=stall)
+    except Exception as e:
+        return _fail(f"browser_scroll_to_end: {e}")
 
 
 def tool_browser_click_post(args: dict) -> dict:
@@ -809,6 +1263,9 @@ def tool_browser_click_post(args: dict) -> dict:
         if index >= len(links):
             return _fail(f"browser_click_post: index {index} out of range ({len(links)} posts found)")
         url = links[index]
+        blocked = _blocked_nav_reason(url)
+        if blocked:
+            return _fail(blocked)
         info = _navigate_and_wait(tab, url, wait_s=8.0)
         _PROC["navigated"] = True
         _note_current_url()
@@ -817,6 +1274,103 @@ def tool_browser_click_post(args: dict) -> dict:
         return _ok(url=url, title=info.get("title", ""), text=text)
     except Exception as e:
         return _fail(f"browser_click_post: {e}")
+
+
+def tool_browser_read_replies(args: dict) -> dict:
+    """Structured replies on the current page (post detail / thread).
+
+    v1.2.0. browser_click_post returns one flat 6000-char text blob —
+    mining needs every reply, with author + time + link, and the
+    replies below the fold. This tool expands "show more replies"
+    buttons (EN/JA/ID labels), scrolls to load lazy replies, extracts
+    one structured item per <article>, dedupes across rounds, and says
+    plainly whether more replies may remain (more_remaining / truncated).
+    Use after browser_click_post on a post detail page; on a feed page
+    it returns the feed's posts instead.
+    """
+    try:
+        a = args or {}
+        max_replies = int(a.get("max_replies") or 50)
+        max_replies = max(5, min(max_replies, 200))
+        expand_rounds = int(a.get("expand_rounds") or 3)
+        expand_rounds = max(0, min(expand_rounds, 5))
+        _tidy_tabs()
+        tab = _managed_tab()
+        ws_url = tab.get("webSocketDebuggerUrl")
+        url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
+        title = _cdp_eval(ws_url, "document.title", timeout=5.0) or ""
+
+        seen: dict[str, dict] = {}
+        order: list[str] = []
+        last_new = 0
+        last_clicked = 0
+        # still_growing: the loop ran out of expansion rounds while the
+        # last round was STILL finding new replies — more may remain
+        # below. (Set only in the for...else: a break means we stopped
+        # because the page was exhausted or the max was hit.)
+        still_growing = False
+        for rnd in range(expand_rounds + 1):
+            if rnd > 0:
+                try:
+                    last_clicked = int(
+                        _cdp_eval(ws_url, _EXPAND_REPLIES_JS, timeout=10.0)
+                        or 0)
+                except Exception:
+                    last_clicked = 0
+                time.sleep(2.0)
+            try:
+                data = _cdp_eval(ws_url, _REPLIES_JS, timeout=10.0) or {}
+            except Exception:
+                data = {}
+            new = 0
+            for it in data.get("items") or []:
+                key = it.get("url") or (it.get("text") or "")[:120]
+                if not key or key in seen:
+                    continue
+                seen[key] = {
+                    "author": (it.get("author") or "")[:80],
+                    "text": (it.get("text") or "")[:1000],
+                    "time": it.get("time") or "",
+                    "url": it.get("url") or "",
+                    "main": bool(it.get("main")),
+                    "promoted": bool(it.get("promoted")),
+                }
+                order.append(key)
+                new += 1
+            last_new = new
+            if len(order) >= max_replies:
+                break
+            if rnd > 0 and last_clicked == 0 and new == 0:
+                break
+        else:
+            still_growing = expand_rounds > 0 and last_new > 0
+        total_found = len(order)
+        replies = [seen[k] for k in order[:max_replies]]
+        # Bound the payload: at most ~12k chars of reply text in one call.
+        budget = 12000
+        used = 0
+        kept = []
+        for r in replies:
+            if used + len(r["text"]) > budget and kept:
+                break
+            kept.append(r)
+            used += len(r["text"])
+        truncated = len(kept) < total_found
+        more_remaining = truncated or still_growing
+        out = _ok(url=url, title=title, total_found=total_found,
+                  returned=len(kept), replies=kept,
+                  truncated=truncated, more_remaining=bool(more_remaining))
+        # D41: stamp provenance. Note: read_replies DOES click the
+        # page's own "show more replies" buttons (expand_rounds), so it
+        # is not the scroll-only safe-collect path — the stamp says so
+        # honestly instead of pretending it is.
+        out.update(_safe_provenance())
+        out["provenance_note"] = (
+            "live-dom; replies expanded via the page's own "
+            "'show more replies' buttons (not synthetic fetch)")
+        return out
+    except Exception as e:
+        return _fail(f"browser_read_replies: {e}")
 
 
 def tool_browser_read(args: dict) -> dict:
@@ -845,9 +1399,124 @@ def tool_browser_read(args: dict) -> dict:
             block = youtube_titles_block(titles, url)
             if block:
                 text = block + "\n\n" + text
-        return _ok(url=url, title=title, text=text[:max_chars])
+        # v1.2.0: wall classification rides along so a blocked page is
+        # never reported as an empty-but-loaded page.
+        try:
+            count = int(_cdp_eval(
+                ws_url,
+                "document.querySelectorAll('article, div[role=\"article\"]').length",
+                timeout=5.0) or 0)
+        except Exception:
+            count = 0
+        wall, wall_hint = _detect_wall(title, text, count)
+        out = _ok(url=url, title=title, text=text[:max_chars],
+                  wall=wall, wall_hint=wall_hint)
+        out.update(_safe_provenance())  # D41: live-dom stamp
+        return out
     except Exception as e:
         return _fail(f"browser_read: {e}")
+
+
+def tool_browser_locate(args: dict) -> dict:
+    """Screen coordinates of an element — the bridge to human-input.
+
+    v1.2.0. The fallback ladder needs physical clicks (human_input.py)
+    for bot-sensitive sites, and those need SCREEN coordinates — the
+    agent used to shell out to cdp_point.py for that. This tool returns
+    them directly (same window-offset formula), so the vision →
+    locate → human-input chain works from MCP alone, including in
+    Discord sessions with no shell. Read-only: it locates, never
+    clicks. Give `selector` (CSS, wins when present) or `text`
+    (visible text / aria-label / title / placeholder, substring).
+    When the element is outside the viewport, the coordinates are still
+    returned but in_viewport=false — scroll it into view first, then
+    locate again, instead of clicking blind.
+    """
+    try:
+        a = args or {}
+        text = (a.get("text") or "").strip()
+        selector = (a.get("selector") or "").strip()
+        if not text and not selector:
+            return _fail("browser_locate needs text or selector, e.g. "
+                         "text='Search' or selector='textarea[name=\"q\"]'")
+        _tidy_tabs()
+        tab = _managed_tab()
+        ws_url = tab.get("webSocketDebuggerUrl")
+        found = _cdp_eval(
+            ws_url,
+            _LOCATE_JS % (json.dumps(selector), json.dumps(text)),
+            timeout=10.0)
+        if not found:
+            return _fail(f"browser_locate: nothing on the page matches "
+                         f"{selector or text!r}")
+        out = {"ok": True, "found": True}
+        out.update(found)
+        if not found.get("in_viewport"):
+            out["hint"] = ("Element is outside the visible viewport — "
+                           "scroll it into view first (browser_scroll), "
+                           "then locate again; do not click these "
+                           "coordinates blind.")
+        return out
+    except Exception as e:
+        return _fail(f"browser_locate: {e}")
+
+
+def tool_browser_screenshot(args: dict) -> dict:
+    """PNG screenshot of the managed tab, saved to a file.
+
+    v1.2.0. The vision step of the fallback ladder needs a picture of
+    the page — ffmpeg x11grab needs a shell + DISPLAY, which a Discord
+    session does not have. CDP Page.captureScreenshot works from the
+    MCP server alone. Returns the file path (under
+    ~/.local/share/browser-tools/screenshots/, newest 20 kept) plus
+    size; feed the path to the agent's vision step, then locate the
+    element with browser_locate and click it with human-input.
+    """
+    try:
+        if bool((args or {}).get("dry_run")):
+            shots = BASE / "screenshots"
+            name = ("browser-"
+                    + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                    + ".png")
+            return _ok(dry_run=True, path=str(shots / name),
+                       note="dry-run: no screenshot taken")
+        _tidy_tabs()
+        tab = _managed_tab()
+        ws_url = tab.get("webSocketDebuggerUrl")
+        res = _cdp_call(ws_url, "Page.captureScreenshot",
+                        {"format": "png"}, timeout=20.0)
+        data = res.get("data") or ""
+        raw = base64.b64decode(data)
+        if not raw.startswith(b"\x89PNG"):
+            return _fail("browser_screenshot: CDP did not return a PNG")
+        shots = BASE / "screenshots"
+        shots.mkdir(parents=True, exist_ok=True)
+        name = ("browser-"
+                + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                + ".png")
+        path = shots / name
+        path.write_bytes(raw)
+        # Prune: keep the newest 20 screenshots.
+        try:
+            olds = sorted(shots.glob("browser-*.png"),
+                          key=lambda p: p.stat().st_mtime)
+            for p in olds[:-20]:
+                p.unlink(missing_ok=True)
+        except Exception:
+            pass
+        url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
+        title = _cdp_eval(ws_url, "document.title", timeout=5.0) or ""
+        try:
+            width = int(_cdp_eval(ws_url, "window.innerWidth",
+                                  timeout=5.0) or 0)
+            height = int(_cdp_eval(ws_url, "window.innerHeight",
+                                   timeout=5.0) or 0)
+        except Exception:
+            width, height = 0, 0
+        return _ok(path=str(path), bytes=len(raw), width=width,
+                   height=height, url=url, title=title)
+    except Exception as e:
+        return _fail(f"browser_screenshot: {e}")
 
 
 def tool_browser_click(args: dict) -> dict:
@@ -989,6 +1658,467 @@ def tool_browser_done(args: dict) -> dict:
         return _fail(f"browser_done: {e}")
 
 
+# ------------------------------------------------- human-input rung (v1.2.0)
+# Physical OS-level input via human_input.py. CDP is READ-ONLY here:
+# coordinates come from CDP reads (browser_point) or from a screenshot
+# the vision tool located — never from model-invented numbers.
+# human_input.py itself holds /tmp/human_input.lock (max 120 s).
+
+_HUMAN_CALLS: list[float] = []       # timestamps of human actions (rate limit)
+_HUMAN_FAILS: dict[str, int] = {}    # identical-failure counts (circuit breaker)
+
+
+def _blocked_nav_reason(url: str) -> str | None:
+    """DM/message destinations are refused. Returns the refusal or None."""
+    try:
+        host = urllib.parse.urlparse(url or "").netloc.lower().split(":")[0]
+        path = urllib.parse.urlparse(url or "").path.lower()
+    except Exception:
+        return None
+    hay = host + path
+    for pat in BLOCKED_NAV_PATTERNS:
+        if re.search(pat, hay):
+            return (f"refused: {url} is a DM/message destination — "
+                    "direct messages are forbidden on every platform "
+                    "(mayo-browser platform rules)")
+    return None
+
+
+def _human_ledger(tool: str, args: dict, url: str, ok: bool) -> None:
+    try:
+        BASE.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tool": tool, "url": (url or "")[:300], "ok": ok,
+            "args": {k: (str(v)[:200]) for k, v in (args or {}).items()},
+        }
+        with open(HUMAN_LEDGER, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _human_guard(tool: str, args: dict) -> str | None:
+    """Rate limit + identical-failure breaker. Returns refusal or None."""
+    now = time.time()
+    _HUMAN_CALLS[:] = [t for t in _HUMAN_CALLS
+                       if now - t < HUMAN_RATE_LIMIT_WINDOW_S]
+    if len(_HUMAN_CALLS) >= HUMAN_RATE_LIMIT_N:
+        return (f"human-action rate limit: {HUMAN_RATE_LIMIT_N} actions per "
+                f"{HUMAN_RATE_LIMIT_WINDOW_S // 60} min reached — stop and "
+                "report it, do not dodge it by switching tools")
+    key = tool + ":" + json.dumps(args or {}, sort_keys=True,
+                                  ensure_ascii=False)[:300]
+    if _HUMAN_FAILS.get(key, 0) >= HUMAN_BREAKER_AFTER:
+        return (f"circuit breaker: this exact {tool} call failed "
+                f"{HUMAN_BREAKER_AFTER} times in a row — change rung or "
+                "argument, or report at rung 6; do not repeat it")
+    return None
+
+
+def _human_note(tool: str, args: dict, ok: bool) -> None:
+    _HUMAN_CALLS.append(time.time())
+    key = tool + ":" + json.dumps(args or {}, sort_keys=True,
+                                  ensure_ascii=False)[:300]
+    _HUMAN_FAILS[key] = 0 if ok else _HUMAN_FAILS.get(key, 0) + 1
+
+
+def _managed_url() -> str:
+    try:
+        tab = _managed_tab()
+        return _cdp_eval(tab.get("webSocketDebuggerUrl"),
+                         "window.location.href", timeout=5.0) or ""
+    except Exception:
+        return ""
+
+
+def _screen_size() -> tuple[int, int]:
+    try:
+        out = subprocess.run(["xdotool", "getdisplaygeometry"],
+                             capture_output=True, text=True,
+                             timeout=5, env={**os.environ, "DISPLAY": ":1"})
+        w, h = out.stdout.split()
+        return int(w), int(h)
+    except Exception:
+        return 1920, 1080
+
+
+def _run_human(argv: list[str], dry_run: bool) -> dict:
+    """Run human_input.py (or plan it with --dry-run). Returns parsed output."""
+    cmd = [sys.executable, str(HUMAN_INPUT)]
+    if dry_run:
+        # --dry-run is a TOP-LEVEL flag: it must precede the subcommand.
+        # Appending it after ("move ... --dry-run") is NOT parsed and the
+        # script would attempt a REAL move (caught live 2026-12-03).
+        cmd.append("--dry-run")
+    cmd += argv
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=130)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "human_input timed out (>130 s, lock held?)"}
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode != 0:
+        return {"ok": False, "error": out.strip()[:500] or "human_input failed"}
+    return {"ok": True, "output": out.strip()[:500]}
+
+
+def _resolve_point(args: dict) -> dict:
+    """Selector -> screen X Y via CDP read + window-offset correction
+    (the cdp_point.py formula, in-process so no extra dependency)."""
+    selector = (args or {}).get("selector", "") or ""
+    ws_url = _managed_tab().get("webSocketDebuggerUrl")
+    js = """(() => {
+      const el = document.querySelector(%s);
+      if (!el) return null;
+      const r = el.getClientRects()[0] || el.getBoundingClientRect();
+      if (!r || r.width === 0) return null;
+      const vis = r.bottom > 0 && r.top < window.innerHeight
+        && r.right > 0 && r.left < window.innerWidth;
+      return {x: r.x + r.width / 2, y: r.y + r.height / 2,
+              w: r.width, h: r.height, visible: vis,
+              label: (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 80)};
+    })()""" % json.dumps(selector)
+    pt = _cdp_eval(ws_url, js, timeout=10.0)
+    if not pt:
+        return _fail(f"browser_point: nothing matches '{selector}'")
+    win = _cdp_eval(ws_url,
+                    "({sx: window.screenX, sy: window.screenY, "
+                    "ow: window.outerWidth, iw: window.innerWidth, "
+                    "oh: window.outerHeight, ih: window.innerHeight})",
+                    timeout=5.0) or {}
+    sx = pt["x"] + (win.get("sx", 0) or 0) + ((win.get("ow", 0) or 0) - (win.get("iw", 0) or 0)) / 2
+    sy = pt["y"] + (win.get("sy", 0) or 0) + ((win.get("oh", 0) or 0) - (win.get("ih", 0) or 0))
+    return {"ok": True, "x": int(round(sx)), "y": int(round(sy)),
+            "visible": bool(pt.get("visible")),
+            "label": pt.get("label", ""), "selector": selector}
+
+
+def tool_browser_point(args: dict) -> dict:
+    try:
+        selector = ((args or {}).get("selector") or "").strip()
+        if not selector:
+            return _fail("browser_point needs a CSS selector")
+        out = _resolve_point({"selector": selector})
+        if not out.get("ok"):
+            return out
+        if not out.get("visible"):
+            return _fail(f"browser_point: '{selector}' is outside the visible "
+                         "viewport — scroll it into view first, then retry")
+        return _ok(x=out["x"], y=out["y"], label=out.get("label", ""),
+                   selector=selector)
+    except Exception as e:
+        return _fail(f"browser_point: {e}")
+
+
+def tool_browser_human_click(args: dict) -> dict:
+    a = args or {}
+    dry_run = bool(a.get("dry_run"))
+    guard = _human_guard("browser_human_click", a)
+    if guard:
+        return _fail(guard)
+    try:
+        _tidy_tabs()
+        url = _managed_url()
+        blocked = _blocked_nav_reason(url)
+        if blocked:
+            return _fail(blocked)
+        selector = (a.get("selector") or "").strip()
+        x, y = a.get("x"), a.get("y")
+        if selector:
+            pt = _resolve_point({"selector": selector})
+            if not pt.get("ok"):
+                _human_note("browser_human_click", a, False)
+                _human_ledger("browser_human_click", a, url, False)
+                return pt
+            x, y = pt["x"], pt["y"]
+            label = pt.get("label", "")
+        elif isinstance(x, int) and isinstance(y, int):
+            w, h = _screen_size()
+            if not (0 <= x < w and 0 <= y < h):
+                _human_note("browser_human_click", a, False)
+                _human_ledger("browser_human_click", a, url, False)
+                return _fail(f"browser_human_click: ({x}, {y}) is outside "
+                             f"the screen {w}x{h} — coordinates must come "
+                             "from browser_screenshot + vision, never invented")
+            label = ""
+        else:
+            _human_note("browser_human_click", a, False)
+            _human_ledger("browser_human_click", a, url, False)
+            return _fail("browser_human_click needs a selector, or x + y "
+                         "from browser_screenshot + vision")
+        res = _run_human(["move", str(x), str(y), "--click"], dry_run)
+        _human_note("browser_human_click", a, res["ok"])
+        _human_ledger("browser_human_click", a, url, res["ok"])
+        if not res["ok"]:
+            return _fail(res["error"])
+        time.sleep(1.5)
+        return _ok(x=x, y=y, label=label, url=_managed_url(),
+                   note="Physical click done. Verify with browser_read — "
+                        "a click that changes nothing means the site "
+                        "ignored it; do not claim success from the click alone.")
+    except Exception as e:
+        _human_note("browser_human_click", a, False)
+        return _fail(f"browser_human_click: {e}")
+
+
+def tool_browser_human_scroll(args: dict) -> dict:
+    a = args or {}
+    dry_run = bool(a.get("dry_run"))
+    guard = _human_guard("browser_human_scroll", a)
+    if guard:
+        return _fail(guard)
+    try:
+        direction = (a.get("direction") or "down").strip().lower()
+        if direction not in ("up", "down"):
+            return _fail("browser_human_scroll: direction must be 'up' or 'down'")
+        n = int(a.get("n") or 3)
+        n = max(1, min(n, 10))
+        url = _managed_url()
+        res = _run_human(["scroll", direction, str(n)], dry_run)
+        _human_note("browser_human_scroll", a, res["ok"])
+        _human_ledger("browser_human_scroll", a, url, res["ok"])
+        if not res["ok"]:
+            return _fail(res["error"])
+        time.sleep(1.0)
+        return _ok(direction=direction, n=n, url=_managed_url())
+    except Exception as e:
+        _human_note("browser_human_scroll", a, False)
+        return _fail(f"browser_human_scroll: {e}")
+
+
+def tool_browser_human_type(args: dict) -> dict:
+    a = args or {}
+    dry_run = bool(a.get("dry_run"))
+    guard = _human_guard("browser_human_type", a)
+    if guard:
+        return _fail(guard)
+    try:
+        text = (a.get("text") or "").strip()
+        if not text:
+            return _fail("browser_human_type needs text to type")
+        if len(text) > 2000:
+            return _fail("browser_human_type: text over 2000 chars — split it")
+        url = _managed_url()
+        blocked = _blocked_nav_reason(url)
+        if blocked:
+            return _fail(blocked)
+        if bool(a.get("submit")):
+            text = text + "\n"
+        res = _run_human(["type", text], dry_run)
+        _human_note("browser_human_type", a, res["ok"])
+        _human_ledger("browser_human_type",
+                      {**a, "text": text[:200]}, url, res["ok"])
+        if not res["ok"]:
+            return _fail(res["error"])
+        time.sleep(1.0)
+        return _ok(typed=text[:120], submitted=bool(a.get("submit")),
+                   url=_managed_url())
+    except Exception as e:
+        _human_note("browser_human_type", a, False)
+        return _fail(f"browser_human_type: {e}")
+
+
+def tool_browser_key(args: dict) -> dict:
+    a = args or {}
+    dry_run = bool(a.get("dry_run"))
+    guard = _human_guard("browser_key", a)
+    if guard:
+        return _fail(guard)
+    try:
+        key = (a.get("key") or "").strip()
+        allowed = {"Tab", "Escape", "Return", "space", "Page_Down",
+                   "Page_Up", "Up", "Down", "Left", "Right", "Home", "End",
+                   "BackSpace", "Delete", "ctrl+l", "ctrl+w", "ctrl+r", "F5"}
+        if key not in allowed:
+            return _fail(f"browser_key: '{key}' not in the allowed key set "
+                         f"{sorted(allowed)} — keyboard nav only, no shortcuts "
+                         "that could act on Dre's desktop")
+        if dry_run:
+            _human_note("browser_key", a, True)
+            return _ok(dry_run=True, key=key)
+        proc = subprocess.run(["xdotool", "key", "--clearmodifiers", key],
+                              capture_output=True, text=True, timeout=15,
+                              env={**os.environ, "DISPLAY": ":1"})
+        ok = proc.returncode == 0
+        _human_note("browser_key", a, ok)
+        _human_ledger("browser_key", a, _managed_url(), ok)
+        if not ok:
+            return _fail("browser_key: xdotool failed: "
+                         + (proc.stderr or "").strip()[:300])
+        time.sleep(0.8)
+        return _ok(key=key, url=_managed_url())
+    except Exception as e:
+        _human_note("browser_key", a, False)
+        return _fail(f"browser_key: {e}")
+
+
+def tool_browser_safe_mode(args: dict) -> dict:
+    """Report (and optionally flip, for this process only) safe mode.
+
+    No persistence: the durable switch is env BROWSER_SAFE_SCRAPE
+    (needs a server respawn). A process flip is logged to stderr so it
+    shows up in the server log, and the source field says which switch
+    is in effect.
+    """
+    global SAFE_MODE, _SAFE_MODE_SOURCE
+    a = args or {}
+    want = (a.get("set") or "").strip().lower()
+    if want in ("on", "off"):
+        SAFE_MODE = want == "on"
+        _SAFE_MODE_SOURCE = "process override (browser_safe_mode)"
+        _log(f"safe mode set {want} for this process "
+             f"(env still says {_safe_mode_from_env()})")
+    elif want:
+        return _fail("browser_safe_mode: 'set' must be 'on' or 'off'")
+    return _ok(safe_mode=bool(SAFE_MODE), source=_SAFE_MODE_SOURCE,
+               default=True,
+               note=("Safe mode ON (default): content comes only from the "
+                     "live DOM of the managed tab — no direct HTTP fetch, "
+                     "no synthetic JS, no navigate-to-extract, no clicks "
+                     "to force-load hidden content. "
+                     "Set BROWSER_SAFE_SCRAPE=0 to turn it off "
+                     "persistently (server respawn needed)."))
+
+
+def tool_browser_safe_collect(args: dict) -> dict:
+    """Collect feed items / replies ONLY from the live DOM (D41).
+
+    v1.3.0. The safe-collect path for mining: scroll-only, no clicks,
+    no navigation while safe mode is on, every item stamped with
+    provenance "live-dom" + page URL + collected_at. On a feed page it
+    returns the feed's posts; on a post detail page, the post + its
+    replies (only the replies already rendered — nothing is expanded
+    by clicking).
+
+    Refusals (safe mode ON, ok=false, nothing collected):
+    - `url` given: navigate-to-extract is forbidden — open the page
+      first with browser_open, then collect from the tab.
+    - `force_expand=true`: synthetic expansion beyond the rendered DOM
+      is forbidden — use browser_read_replies instead (stamped
+      separately) or scroll more.
+    - a login/captcha wall with 0 items rendered: the page is blocked,
+      report the wall, do not invent content.
+    With safe mode OFF the `url` argument navigates first and
+    `force_expand` runs the page's expand buttons — the old lax
+    behaviour, labelled in the result as safe_mode=false.
+    """
+    try:
+        a = args or {}
+        safe = bool(SAFE_MODE)
+        url_arg = (a.get("url") or "").strip()
+        force_expand = bool(a.get("force_expand"))
+        if safe and url_arg:
+            return _fail(
+                "browser_safe_collect: safe mode refuses navigate-to-"
+                "extract — open the page first with browser_open, then "
+                "collect from the managed tab (no `url` argument)")
+        if safe and force_expand:
+            return _fail(
+                "browser_safe_collect: safe mode refuses force_expand — "
+                "only content already rendered in the DOM is collected; "
+                "scroll more (scroll_rounds) or use browser_read_replies")
+        max_items = int(a.get("max_items") or 50)
+        max_items = max(5, min(max_items, 200))
+        scroll_rounds = int(a.get("scroll_rounds") or 0)
+        scroll_rounds = max(0, min(scroll_rounds, 10))
+        pause = float(a.get("pause_s") or 1.5)
+        pause = max(0.5, min(pause, 5.0))
+        _tidy_tabs()
+        tab = _managed_tab()
+        ws_url = tab.get("webSocketDebuggerUrl")
+        if url_arg:
+            if not url_arg.startswith(("http://", "https://")):
+                return _fail("browser_safe_collect needs a full http(s) URL")
+            blocked = _blocked_nav_reason(url_arg)
+            if blocked:
+                return _fail(blocked)
+            _snapshot_tabs()
+            info = _navigate_and_wait(tab, url_arg)
+            _PROC["navigated"] = True
+            _note_current_url()
+        url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
+        title = _cdp_eval(ws_url, "document.title", timeout=5.0) or ""
+        collected_at = datetime.now(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+
+        seen: dict[str, dict] = {}
+        order: list[str] = []
+
+        def harvest() -> int:
+            try:
+                data = _cdp_eval(ws_url, _REPLIES_JS, timeout=10.0) or {}
+            except Exception:
+                return 0
+            new = 0
+            for it in data.get("items") or []:
+                key = it.get("url") or (it.get("text") or "")[:120]
+                if not key or key in seen:
+                    continue
+                seen[key] = {
+                    "author": (it.get("author") or "")[:80],
+                    "text": (it.get("text") or "")[:1000],
+                    "time": it.get("time") or "",
+                    "url": it.get("url") or "",
+                    "main": bool(it.get("main")),
+                    "promoted": bool(it.get("promoted")),
+                    "provenance": "live-dom",
+                    "page_url": url,
+                    "collected_at": collected_at,
+                }
+                order.append(key)
+                new += 1
+            return new
+
+        if force_expand:
+            try:
+                _cdp_eval(ws_url, _EXPAND_REPLIES_JS, timeout=10.0)
+                time.sleep(2.0)
+            except Exception:
+                pass
+        harvest()
+        for _ in range(scroll_rounds):
+            if len(order) >= max_items:
+                break
+            _cdp_eval(ws_url, "window.scrollBy(0, window.innerHeight)",
+                      timeout=5.0)
+            time.sleep(pause)
+            if force_expand:
+                try:
+                    _cdp_eval(ws_url, _EXPAND_REPLIES_JS, timeout=10.0)
+                    time.sleep(1.0)
+                except Exception:
+                    pass
+            harvest()
+        total_found = len(order)
+        items = [seen[k] for k in order[:max_items]]
+        truncated = total_found > len(items)
+        wall, wall_hint = "none", ""
+        if total_found == 0:
+            try:
+                ptitle, pcount, phead = _page_probe(ws_url)
+                wall, wall_hint = _detect_wall(ptitle or title, phead, pcount)
+            except Exception:
+                pass
+            if wall != "none":
+                return _fail(
+                    f"browser_safe_collect: {wall} wall on this page — "
+                    f"{wall_hint} (0 items rendered, nothing collected)")
+        out = _ok(url=url, title=title, total_found=total_found,
+                  returned=len(items), items=items,
+                  truncated=truncated,
+                  more_remaining=bool(truncated),
+                  wall=wall, wall_hint=wall_hint)
+        out.update(_safe_provenance())
+        if not safe:
+            out["provenance_note"] = (
+                "safe mode OFF: this run navigated and/or expanded "
+                "on request — provenance is live-dom but the safe "
+                "guarantees do not apply")
+        return out
+    except Exception as e:
+        return _fail(f"browser_safe_collect: {e}")
+
+
 TOOLS = [
     ("browser_open", tool_browser_open, {
         "type": "object",
@@ -996,7 +2126,7 @@ TOOLS = [
             "url": {"type": "string", "description": "Full https URL to open, e.g. https://x.com/home"},
         },
         "required": ["url"],
-    }, "USE THIS FIRST for any web browsing — open a web page in the agent's ONE managed browser tab (the persistent Chrome, already logged in). Use this to open X, Threads, Facebook, or any page — do NOT use browser_exec or browser_cdp, and do not open new tabs yourself. Arguments: url (full https URL, required). Returns the page title and URL after load."),
+    }, "USE THIS FIRST for any web browsing — open a web page in the agent's ONE managed browser tab (the persistent Chrome, already logged in). Use this to open X, Threads, Facebook, or any page — do NOT use browser_exec or browser_cdp, and do not open new tabs yourself. Arguments: url (full https URL, required). Returns the page title and URL after load, plus wall (none/login/captcha/challenge/rate_limit/error): if wall is not none, the page is blocked — report the block, do not invent content."),
     ("browser_wait", tool_browser_wait, {
         "type": "object",
         "properties": {
@@ -1004,7 +2134,7 @@ TOOLS = [
             "timeout_s": {"type": "number", "description": "Max seconds to wait (default 30)"},
         },
         "required": [],
-    }, "Wait until page content appears in the managed tab. Feeds like X load their posts seconds AFTER the page loads, so ALWAYS call this after browser_open before reading or clicking — otherwise you will see an empty page and wrongly conclude there is a login wall. Arguments: selector (CSS selector, default 'article'), timeout_s (default 30). On Threads the feed items are NOT <article> elements — wait on 'a[href*=\"/post/\"]' there instead. On YouTube wait on 'a[href*=\"/watch?\"]'; on Facebook on 'div[role=\"article\"]'. Returns how many matches were found."),
+    }, "Wait until page content appears in the managed tab. Feeds like X load their posts seconds AFTER the page loads, so ALWAYS call this after browser_open before reading or clicking — otherwise you will see an empty page and wrongly conclude there is a login wall. Arguments: selector (CSS selector, default 'article'), timeout_s (default 30). On Threads the feed items are NOT <article> elements — wait on 'a[href*=\"/post/\"]' there instead. On YouTube wait on 'a[href*=\"/watch?\"]'; on Facebook on 'div[role=\"article\"]'. Returns how many matches were found, plus wall when nothing matched (login/captcha/challenge/rate_limit/error) so you know WHY it is empty."),
     ("browser_scroll", tool_browser_scroll, {
         "type": "object",
         "properties": {
@@ -1013,6 +2143,15 @@ TOOLS = [
         },
         "required": [],
     }, "Scroll the managed browser tab down to load more feed posts. Arguments: times (how many viewport scrolls, default 1), pause_s (pause between scrolls, default 1.5). Returns the number of posts (articles) now on the page."),
+    ("browser_scroll_to_end", tool_browser_scroll_to_end, {
+        "type": "object",
+        "properties": {
+            "max_scrolls": {"type": "integer", "description": "Max viewport scrolls before giving up (default 20)"},
+            "stall_rounds": {"type": "integer", "description": "Stop after this many scrolls with no new content (default 3)"},
+            "pause_s": {"type": "number", "description": "Seconds to pause between scrolls (default 1.5)"},
+        },
+        "required": [],
+    }, "Scroll the managed tab until the feed is exhausted (reached_end=true) or the scroll budget runs out — use this when you need ALL of a feed instead of a fixed number of scrolls. Stops on its own when nothing new loads for stall_rounds scrolls, so it cannot loop forever. Arguments: max_scrolls (default 20), stall_rounds (default 3), pause_s (default 1.5). Returns scrolled, reached_end, articles, body_chars."),
     ("browser_click_post", tool_browser_click_post, {
         "type": "object",
         "properties": {
@@ -1020,13 +2159,54 @@ TOOLS = [
         },
         "required": [],
     }, "Open one post from the feed in detail (with its replies). Works on X (/status/), Threads (/post/), YouTube (/watch?, /shorts/), Facebook (/posts/), Reddit (/comments/). Use after browser_open + browser_wait. Arguments: index (0 = first post on the page, 1 = second, default 0). Returns the post URL, title, and full text including replies. Do NOT click with browser_exec JS or computer_use — use this tool."),
+    ("browser_read_replies", tool_browser_read_replies, {
+        "type": "object",
+        "properties": {
+            "max_replies": {"type": "integer", "description": "Max replies to return (default 50)"},
+            "expand_rounds": {"type": "integer", "description": "How many expand-and-scroll rounds to load more replies (default 3)"},
+        },
+        "required": [],
+    }, "Read ALL replies on a post detail page as structured items (author, text, time, url, main=true for the original post, promoted=true for injected ads) — use after browser_click_post when you need the replies, not just the post. Expands 'show more replies' buttons and scrolls to load lazy replies, dedupes them, and reports total_found / returned / truncated / more_remaining honestly. Works on X, Threads (no <article> elements there — structural fallback), Facebook, Reddit. Arguments: max_replies (default 50), expand_rounds (default 3)."),
     ("browser_read", tool_browser_read, {
         "type": "object",
         "properties": {
             "max_chars": {"type": "integer", "description": "Max characters of body text to return"},
         },
         "required": [],
-    }, "Read the current page in the managed browser tab: URL, title, and body text. Use after browser_open/browser_wait/browser_scroll to see what is on the page. Arguments: max_chars (default 4000)."),
+    }, "Read the current page in the managed browser tab: URL, title, and body text. Use after browser_open/browser_wait/browser_scroll to see what is on the page. Arguments: max_chars (default 4000). The result also carries wall (none/login/captcha/challenge/rate_limit/error): if wall is not none, the page is blocked — report the block, do not invent content."),
+    ("browser_safe_collect", tool_browser_safe_collect, {
+        "type": "object",
+        "properties": {
+            "max_items": {"type": "integer", "description": "Max items to return (default 50)"},
+            "scroll_rounds": {"type": "integer", "description": "Viewport scrolls to load more (default 0, max 10)"},
+            "pause_s": {"type": "number", "description": "Seconds to pause between scrolls (default 1.5)"},
+            "url": {"type": "string", "description": "ONLY when safe mode is off: URL to navigate to first (refused when safe mode is on)"},
+            "force_expand": {"type": "boolean", "description": "ONLY when safe mode is off: click the page's 'show more' buttons (refused when safe mode is on)"},
+        },
+        "required": [],
+    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in the managed tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
+    ("browser_safe_mode", tool_browser_safe_mode, {
+        "type": "object",
+        "properties": {
+            "set": {"type": "string", "description": "'on' or 'off' — flip safe mode for this process only (default: just report)"},
+        },
+        "required": [],
+    }, "Report the safe-scrape mode (D41): safe_mode true/false, where the setting comes from (env BROWSER_SAFE_SCRAPE or a process override), and what safe mode guarantees. With set='on'/'off' it flips the mode for this running server process only (logged, not persisted — the durable switch is the BROWSER_SAFE_SCRAPE env var, default on). Takes no arguments to just report."),
+    ("browser_locate", tool_browser_locate, {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "description": "Visible text / aria-label / title of the element, e.g. 'Search'"},
+            "selector": {"type": "string", "description": "CSS selector, e.g. 'textarea[name=\"q\"]' (wins when present)"},
+        },
+        "required": [],
+    }, "Find an element's SCREEN coordinates (x, y) on the current page — the bridge to physical human-input clicks. Give text (visible words or aria-label) or selector. Read-only: locates, never clicks. Use the returned x/y with human_input.py move --click when a site resists CDP clicks, or after a vision pass. If in_viewport is false, scroll the element into view first and locate again — do not click blind."),
+    ("browser_screenshot", tool_browser_screenshot, {
+        "type": "object",
+        "properties": {
+            "dry_run": {"type": "boolean", "description": "Plan only, take no screenshot (default false)"},
+        },
+        "required": [],
+    }, "Take a PNG screenshot of the managed browser tab and save it to a file (returns the path). Use it for the vision step: look at the screenshot to find a menu, button, or position the DOM tools cannot, then get exact coordinates with browser_locate and click with human-input. Takes no arguments."),
     ("browser_click", tool_browser_click, {
         "type": "object",
         "properties": {
@@ -1048,6 +2228,49 @@ TOOLS = [
         "properties": {},
         "required": [],
     }, "Go back one page in the managed browser tab — use after browser_click_post to return to the feed. Takes no arguments."),
+    ("browser_point", tool_browser_point, {
+        "type": "object",
+        "properties": {
+            "selector": {"type": "string", "description": "CSS selector of the element, e.g. 'button[aria-label=\"Notifications\"]'"},
+        },
+        "required": ["selector"],
+    }, "Get the SCREEN coordinates (X Y) of a page element for a physical click. CDP read + window-offset correction — NEVER use raw getBoundingClientRect numbers, they miss by ~560px left + ~185px up in Dre's floating Chrome window. Fails if the element is outside the visible viewport (scroll it into view first). Arguments: selector (required)."),
+    ("browser_human_click", tool_browser_human_click, {
+        "type": "object",
+        "properties": {
+            "selector": {"type": "string", "description": "CSS selector to click (preferred)"},
+            "x": {"type": "integer", "description": "Screen X from browser_screenshot + vision or browser_point (only when no selector)"},
+            "y": {"type": "integer", "description": "Screen Y from browser_screenshot + vision or browser_point (only when no selector)"},
+            "dry_run": {"type": "boolean", "description": "Plan only, move nothing (default false)"},
+        },
+        "required": [],
+    }, "PHYSICAL mouse click (Bezier-curve move + click via human_input.py, 120 s lock) — the rung to use when a CDP click is ignored or the site shows a bot-wall: physical input passes bot-entropy checks that injected clicks fail. Prefer selector; use x/y ONLY with coordinates from browser_screenshot + vision or browser_point in this same turn — never invented numbers. Always verify the effect with browser_read afterwards. Arguments: selector (preferred) or x + y, dry_run (optional)."),
+    ("browser_human_scroll", tool_browser_human_scroll, {
+        "type": "object",
+        "properties": {
+            "direction": {"type": "string", "description": "'up' or 'down' (default 'down')"},
+            "n": {"type": "integer", "description": "Wheel clicks, 1-10 (default 3)"},
+            "dry_run": {"type": "boolean", "description": "Plan only, scroll nothing (default false)"},
+        },
+        "required": [],
+    }, "PHYSICAL wheel scroll (burst + jitter via human_input.py) — use when CDP browser_scroll does not move the page on a bot-sensitive site. Arguments: direction ('up'/'down', default 'down'), n (default 3), dry_run (optional)."),
+    ("browser_human_type", tool_browser_human_type, {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "description": "Text to type (max 2000 chars)"},
+            "submit": {"type": "boolean", "description": "Press Enter after typing (default false)"},
+            "dry_run": {"type": "boolean", "description": "Plan only, type nothing (default false)"},
+        },
+        "required": [],
+    }, "PHYSICAL typing (Gaussian per-character delays via human_input.py) — click the field first with browser_human_click. Use when CDP browser_type is ignored by the site. Arguments: text (required, max 2000 chars), submit (optional), dry_run (optional)."),
+    ("browser_key", tool_browser_key, {
+        "type": "object",
+        "properties": {
+            "key": {"type": "string", "description": "One key: Tab, Escape, Return, space, Page_Down, Page_Up, Up, Down, Left, Right, Home, End, BackSpace, Delete, ctrl+l, ctrl+w, ctrl+r, F5"},
+            "dry_run": {"type": "boolean", "description": "Plan only, press nothing (default false)"},
+        },
+        "required": ["key"],
+    }, "Press ONE keyboard key (xdotool, DISPLAY=:1) — keyboard-navigation rung: Tab to move focus, Enter/Space to activate, Escape to close overlays, Page_Down to scroll, ctrl+l to focus the address bar. Only the listed keys are allowed. Arguments: key (required), dry_run (optional)."),
     ("browser_list_tabs", tool_browser_list_tabs, {
         "type": "object",
         "properties": {},

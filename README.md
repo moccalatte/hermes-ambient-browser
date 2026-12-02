@@ -26,10 +26,19 @@ Hermes agent ──MCP (stdio)──> ambient-browser-mcp.py ──CDP──> yo
 - **One profile, always.** The agent never switches profiles and never
   launches a second browser. Same profile every time, so logins and
   context carry over.
-- **Tools that do the work, not prose the model must follow.** Ten
-  small tools (`browser_open`, `browser_wait`, `browser_read` …) with
-  simple arguments. The waiting, scrolling, tab cleanup and reply
-  extraction all happen in code, so even a weak model gets it right.
+- **Tools that do the work, not prose the model must follow.** Twenty-one
+  small MCP tools (`browser_open`, `browser_wait`, `browser_read` … plus
+  `browser_scroll_to_end`, `browser_read_replies`, `browser_locate`,
+  the safe-scrape pair `browser_safe_collect` / `browser_safe_mode`
+  (v1.3.0, D41) and the human-input rung `browser_point`,
+  `browser_screenshot`, `browser_human_click/scroll/type`,
+  `browser_key`) with simple arguments. The waiting, scrolling, tab
+  cleanup and reply extraction
+  all happen in code, so even a weak model gets it right. When a site
+  ignores injected clicks, the physical-input rung (OS-level mouse via
+  `human_input.py`) passes the bot-entropy check instead — see
+  `skills/mayo-browser/SKILL.md` in hermes-muse-like for the full
+  fallback ladder.
 - **An agent that actually picks the browser.** A small hook makes sure
   general browsing goes through these tools instead of the generic
   `browser_exec` — while a sanctioned workflow such as a scraper
@@ -47,24 +56,6 @@ Log in to the sites you need, then leave this Chrome running. That is
 the whole browser setup — the agent will attach to this same Chrome
 every time. (On Windows, add the flags to your Chrome shortcut's target
 instead; on macOS the same flags work from a terminal.)
-
-**One profile, always — this is the rule that matters.** The agent
-must attach to the *same* Chrome profile every time, or your logins
-won't carry over. Two ways to do that:
-
-- **Simplest:** launch your everyday Chrome with the flags above. The
-  agent uses the profile you already live in.
-- **Cleaner (recommended if you share the machine):** give the agent
-  its own persistent profile, with a generic name, and log in once:
-
-```bash
-chrome --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
-  --user-data-dir="$HOME/.config/chrome-ambient"
-```
-
-Either way, never switch profiles and never launch a second Chrome for
-the agent — one profile, always the same one. (On a server, run Chrome
-as a service with the same flags so it survives reboots.)
 
 ### 2. Copy the server
 
@@ -91,9 +82,8 @@ mcp_servers:
 
 On Windows use `command: python` (or `py -3`) and the Windows path to
 the file. Repeat for every profile that should browse. The name
-`ambient_browser` is yours to change. (It may share its base name with
-the plugin's toolset `ambient_browser`: Hermes lists MCP servers as
-toolsets named `mcp-<server>`, so the two never collide.)
+`ambient_browser` is yours to change, with one rule: it must not equal
+the name of any plugin toolset (see "Why MCP, not a plugin?" below).
 
 ### 4. Add the enforcement hook (recommended)
 
@@ -148,13 +138,10 @@ plain Python with no third-party packages — no Node, no npm.
 **The MCP server (`ambient-browser-mcp.py`) — the tools.** It speaks
 MCP over stdio (the standard way Hermes connects helper programs) and
 drives your Chrome through CDP, the Chrome DevTools Protocol — the same
-local control channel developer tools use. It exposes ten tools
+local control channel developer tools use. It exposes eight tools
 (listed below). Every call also tidies tabs: tabs the agent created get
 closed, surplus blank tabs get closed, and your own tabs are never
-touched. When the server's use ends, it puts the managed tab back on
-the page it showed before the agent started browsing — unless you have
-used that tab yourself since, in which case it leaves it alone
-(`browser_done` does the same thing on demand).
+touched.
 
 **The enforcement hook (`browser-enforce.py`) — the steering.** Hermes
 lets you run a small script before every tool call. This one looks at
@@ -165,8 +152,13 @@ tools to use instead. `computer_use` is not touched — it stays
 available as the desktop fallback.
 
 **The plugin (`plugin/`) — included, but not the route.** It contains
-the same eight tools as a Hermes plugin (the MCP server adds two
-more: `browser_list_tabs` and `browser_done`). It is here for hosts where
+the original eight tools as a Hermes plugin (the MCP server has since
+grown to twenty-one: `browser_list_tabs`, `browser_done`,
+`browser_scroll_to_end`, `browser_read_replies`, `browser_locate`,
+`browser_screenshot`, `browser_point`, `browser_human_click`,
+`browser_human_scroll`, `browser_human_type`, `browser_key`,
+`browser_safe_collect`, `browser_safe_mode`). The plugin
+is not kept in lock-step with the MCP server — it is here for hosts where
 plugin toolsets load; read the next section before relying on it. To
 install it: copy `plugin/` to `~/.hermes/plugins/ambient-browser/`,
 add `ambient-browser` to the profile's `plugins.enabled` list, and
@@ -195,28 +187,69 @@ the catalog. The hook exists to close that gap in code, not in prose.
 
 ## The tools
 
-All ten work on **one managed tab** in your persistent Chrome. A
+All eight work on **one managed tab** in your persistent Chrome. A
 keep-list at `~/.config/browser-tools/keep-tabs.txt` spares matching
 tabs from cleanup.
 
 | Tool | What it does |
 | --- | --- |
-| `browser_open(url)` | Navigate the managed tab to a full `https` URL. Returns title + URL after load. |
-| `browser_wait(selector, timeout_s)` | Poll until the selector matches content (default `article`, up to 60 s). Returns count + `ready`. Feeds need this — reading instantly returns 0 articles. |
+| `browser_open(url)` | Navigate the managed tab to a full `https` URL. Returns title + URL after load, plus `wall` when the page is a login/captcha wall instead of content. |
+| `browser_wait(selector, timeout_s)` | Poll until the selector matches content (default `article`, up to 60 s). Returns count + `ready`. Feeds need this — reading instantly returns 0 articles. When nothing matches, reports `wall` so you know why. |
 | `browser_scroll(times)` | Scroll the managed tab, report the article count. |
+| `browser_scroll_to_end(max_scrolls, stall_rounds)` | Scroll until the feed is exhausted (`reached_end=true`) or the scroll budget runs out. Stops on its own when nothing new loads — use when you need ALL of a feed. |
 | `browser_click_post(index)` | Open a feed post's detail page (navigates to the post URL, no synthetic click) with its replies. Knows X (`/status/`), Threads (`/post/`), YouTube (`/watch?`, `/shorts/`), Facebook (`/posts/`), Reddit (`/comments/`). |
-| `browser_read()` | Title + URL + body text of the managed tab. |
+| `browser_read_replies(max_replies, expand_rounds)` | Structured replies on a post detail page (author, text, time, url, `main` for the original post). Expands "show more replies", scrolls to load lazy replies, dedupes, reports `total_found` / `returned` / `truncated` / `more_remaining`. |
+| `browser_read()` | Title + URL + body text of the managed tab, plus `wall` when the page is blocked. |
+| `browser_locate(text, selector)` | Screen coordinates (x, y) of an element — the bridge to physical human-input clicks. Read-only; locates, never clicks. |
+| `browser_screenshot()` | PNG screenshot of the managed tab, saved to a file (returns the path) — the vision step. |
 | `browser_click(text)` | Click a button or link by visible text — or by `aria-label` / `title` for icon-only buttons (e.g. Gemini's send button). A disabled button is reported honestly instead of faked as success. |
 | `browser_type(text, submit)` | Type into the first visible text field (or an explicit selector) so React-controlled fields pick it up. `submit=true` presses Enter. After submitting a chat prompt, the answer takes seconds — read again, don't conclude failure from the first read. |
 | `browser_back()` | Go back one page in the managed tab. |
-| `browser_list_tabs()` | List the open page tabs (URL + title each, flagged which one is the agent's managed tab). Read-only. |
-| `browser_done()` | Finish browsing: close tabs the agent created and return the managed tab to the page it showed before this browsing session. Call when the browsing task is done. |
+| `browser_list_tabs()` | Read-only list of open tabs (which one is managed). |
+| `browser_done()` | End of use: close agent-created tabs, restore the managed tab to its pre-use URL (skipped if the user used the tab since). |
+| `browser_point(selector)` | Screen coordinates (x, y) of an element (CDP read + window-offset correction). Never use raw `getBoundingClientRect` — it misses by ~560px left + ~185px up in a floating Chrome window. |
+| `browser_human_click(selector, x, y)` | Physical mouse move (Bezier curve) + click via `human_input.py` (lock 120 s). Prefer `selector`; use `x, y` only from `browser_screenshot` + vision or `browser_point` in the same turn. |
+| `browser_human_scroll(direction, n)` | Physical wheel scroll (burst + jitter). Use when CDP scroll does not move the page (bot-sensitive site). |
+| `browser_human_type(text, submit)` | Physical typing (Gaussian delays). Click the field first with `browser_human_click`. |
+| `browser_key(key)` | One keyboard key (`Tab`, `Escape`, `Page_Down`, `Enter`, `ctrl+l`, ...). Keyboard-navigation rung. |
+| `browser_safe_collect(max_items, scroll_rounds)` | SAFE-SCRAPE collect (v1.3.0, D41): feed posts / replies ONLY from the live DOM already rendered in the managed tab — scroll-only, no clicks, no navigation while safe mode is on; every item stamped provenance `live-dom` + page URL + collected_at. A `url` argument or `force_expand=true` is refused while safe mode is on. |
+| `browser_safe_mode(set)` | Report safe-scrape mode (on/off + source); `set='on'/'off'` flips it for the running process only (logged). |
+
+## Safe-scrape mode (v1.3.0, D41)
+
+Safe mode is ON by default (`BROWSER_SAFE_SCRAPE=1`). Content may only
+come from the DOM already rendered in the managed tab:
+
+- ALLOWED: reading the rendered DOM; scrolling the browser itself
+  performs so the site loads more; reading replies already loaded.
+- FORBIDDEN in safe mode (enforced in code, not just prose): direct
+  HTTP fetch to a content URL outside the browser (no such tool
+  exists); synthetic/arbitrary JS evaluation (no generic eval tool
+  exists — all JS is fixed server-side strings); navigate-to-extract
+  (`browser_safe_collect` refuses a `url` argument while safe is on);
+  reading other tabs; clicks to force-load hidden content
+  (`browser_safe_collect` is scroll-only).
+- Provenance: `browser_read`, `browser_read_replies` and
+  `browser_safe_collect` stamp `provenance: "live-dom"` + `safe_mode`
+  on every content result. The mining layer (`mayo-mining` collect)
+  can demand that stamp with its DOM-provenance gate
+  (`require_dom_provenance=True`, or env
+  `MINING_REQUIRE_DOM_PROVENANCE=1`; gate default OFF so existing
+  CSV/batch pipelines keep working).
+- Off switch: `BROWSER_SAFE_SCRAPE=0` (persistent, needs a server
+  respawn) or `browser_safe_mode` `set='off'` for the running process
+  only. With safe mode off, `browser_safe_collect` accepts `url`
+  (navigates first) and `force_expand` — and labels the result
+  `safe_mode=false`.
 
 The intended order for a feed task: `browser_open` → `browser_wait`
 until `ready=true` → `browser_read` / `browser_scroll` →
-`browser_click_post` for a post's detail + replies → `browser_back` to
-the feed. Don't skip `browser_wait`, and don't read two seconds after a
-scroll.
+`browser_click_post` for a post's detail + replies →
+`browser_read_replies` for the full structured reply list →
+`browser_back` to the feed. Don't skip `browser_wait`, and don't read two seconds after a
+scroll. For a whole feed, use `browser_scroll_to_end` instead of guessing
+a scroll count; for a menu or button the DOM tools cannot reach, use
+`browser_screenshot` → `browser_locate` → a physical human-input click.
 
 ## Platforms
 
@@ -235,6 +268,10 @@ If you try Windows or macOS, please open an issue with what happened
   `http://127.0.0.1:9222`). Set it if your Chrome listens on another
   port or host. The MCP server reads it; the gateway's own browser
   tools read the same variable.
+- **`BROWSER_SAFE_SCRAPE`** (environment variable, default `1` =
+  safe mode ON). Set to `0` to turn safe-scrape off persistently
+  (server respawn needed). See "Safe-scrape mode" above; the mining
+  side has its own gate, `MINING_REQUIRE_DOM_PROVENANCE` (default off).
 - **Hook allow-list.** `ALLOW_MARKERS` at the top of
   `browser-enforce.py` lists the substrings that let a `browser_exec`
   call through. The defaults cover a scraper browser extension
@@ -309,10 +346,19 @@ Be aware of these before you rely on it:
 
 ## Test
 
+`tests/test_unit.py` — pure-function tests, no Chrome needed (wall
+detection, scroll-to-end stop logic, reply dedupe/truncation, locate
+arguments, protocol handling). Run: `python3 tests/test_unit.py`.
+
 `tests/test_live.py` drives the MCP server through YouTube, Facebook,
 Gemini and Google. It needs a running Chrome with CDP on
 `http://127.0.0.1:9222` (or `BROWSER_CDP_URL`) and prints each raw
 result — exit 0 only if all pass.
+
+`tests/test_live_enhance.py` drives the v1.2.0 tools live: scroll-to-end
+on a finite page, structured replies on a real X post, locate +
+screenshot, and wall detection (positive on a login page, negative on a
+normal page). Same Chrome/CDP requirement; exit 0 only if all pass.
 
 ## License
 
