@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser-mcp.py v1.3.8 login verdicts (B1).
+"""Unit tests for ambient-browser-mcp.py v1.3.9 login verdicts (B1,
+added in v1.3.8).
 
 Pure-function tests + settle-loop tests with _cdp_eval stubbed.
 No Chrome needed.
@@ -154,7 +155,7 @@ check("wall gate: unverified + captcha text still reports captcha",
 names = [t[0] for t in m.TOOLS]
 check("TOOLS exposes browser_login_status",
       "browser_login_status" in names)
-check("VERSION is 1.3.8", m.VERSION == "1.3.8")
+check("VERSION is 1.3.9", m.VERSION == "1.3.9")
 check("legacy _detect_wall unchanged (login page still classifies)",
       m._detect_wall("Log in to X", "Log in to X to see more", 0)[0]
       == "login")

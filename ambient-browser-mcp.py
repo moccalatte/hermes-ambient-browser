@@ -149,6 +149,33 @@ else still loading/empty is "unverified" with an explicit
 wait-and-recheck hint, never a login claim. New tool
 browser_login_status: the explicit check an agent MUST call before
 claiming "not logged in" about any page.)
+(v1.3.9, Ronde 2 R2-13 — exit-path P0 fix, 2026-12-04: the v1.3.5 rule
+"close any unattributed post-snapshot background tab" killed Dre's
+tabs at exit (proven live 2026-12-03: Dre's newtab + FB work tab
+closed by browser_done). The v1.3.5 assumption — "an unattributed
+background tab that appeared after the snapshot can only be agent
+chrome" — is wrong for a long-lived server whose snapshot is taken
+once per process: a tab Dre opened after server start is
+unattributed too. So now: (a) _cleanup_candidates closes an
+unattributed tab ONLY when it is blank/newtab (about:blank only
+comes from the agent path); an unattributed CONTENT tab never
+closes on this path — a leaked agent tab is a leak to clean later,
+killing Dre's tab is unrecoverable; (b) _snapshot_tabs re-takes
+the baseline at the start of a NEW use (snapshot_taken True but
+navigated False, the state browser_done leaves behind), so
+tabs_before is honest per session instead of frozen since server
+start; mid-use (navigated True) the baseline stays frozen;
+(c) browser_done resets clicked alongside navigated/own_tab, so a
+new session cannot inherit the previous session's click and claim
+Dre's pre-existing tabs via _tidy_tabs; (d) _skip_reason mirrors
+the new rule with reason "unattributed" for an unattributed
+content tab. Known residue (inherent, not fixed here): a tab Dre
+opens MID-turn while this agent is clicking can still be claimed
+by _tidy_tabs (seen{tid: my_pid}) and closed at exit — by signal
+it is indistinguishable from a tab the agent's own click opened
+(target=_blank). Invariant this version guarantees: a tab already
+present BEFORE the first tool call of a session is never closed
+by the exit path.)
 (v1.3.7, D44 B1c — fixes for battery findings F1/F2/F5, 2026-12-03:
 (a) F1: _tidy_tabs never closes a baseline tab (in this process's
 tabs_before, or the previous process's via the hygiene file) — a
@@ -258,7 +285,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.8"
+VERSION = "1.3.9"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -860,12 +887,20 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
       only be agent chrome);
     - a tab attributed to a DEAD process (orphan: its owner crashed
       before cleanup; nobody else will ever close it).
-    - v1.3.5: a tab that appeared after its snapshot and is NOT the
-      currently-visible tab, even when unattributed. Attribution is lost
-      when a server process dies mid-turn (its records are pruned); an
-      unattributed background tab that appeared after the snapshot can
-      only be agent chrome — Dre's pre-existing tabs are in before_ids,
-      and a tab Dre is looking at is visible (visible_ids).
+    - v1.3.9: a BLANK/newtab tab that appeared after its snapshot and
+      is NOT the currently-visible tab, even when unattributed
+      (about:blank only comes from the agent path — /json/new or
+      _managed_tab — and chrome://newtab/ is already keep-list
+      protected by the caller). A CONTENT tab with no owner record is
+      NEVER closed here: the v1.3.5 rule closed ANY unattributed
+      post-snapshot background tab, assuming it "can only be agent
+      chrome" — wrong for a long-lived server whose snapshot is
+      taken once per process, since a tab Dre opened after that
+      snapshot is unattributed too (R2-5 P0, 2026-12-03: the rule
+      killed Dre's newtab + FB work tab at exit). A leaked agent
+      content tab is now a leak to clean later; killing Dre's tab
+      is unrecoverable, so the failure direction is chosen
+      deliberately: leak, never kill.
     Never: tabs from before (Dre's), tabs owned by a LIVE other process,
     the currently-visible tab. (Keep-list matches are filtered by the
     caller, which knows the tab URLs.)
@@ -889,8 +924,11 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
             out.add(tid)
         elif owner is not None and not _pid_alive(owner):
             out.add(tid)
-        elif owner is None:
-            # v1.3.5: unattributed post-snapshot background tab.
+        elif owner is None and tid in blank_ids:
+            # v1.3.9: unattributed post-snapshot tab closes ONLY when
+            # blank/newtab. A content tab with no owner record never
+            # closes here — see the v1.3.9 docstring note above (the
+            # v1.3.5 rule killed Dre's tabs, R2-5 P0).
             out.add(tid)
     return out
 
@@ -1287,15 +1325,30 @@ def _managed_url_from_list(pages: list[dict], managed_id: str | None) -> str | N
 def _snapshot_tabs() -> dict:
     """First navigation in this process: record the pre-use tab list.
 
-    Idempotent per process. Never closes anything. Returns the record
+    Idempotent per process while in use; re-taken at the start of a
+    NEW use (v1.3.9, below). Never closes anything. Returns the record
     (also persisted to HYGIENE_FILE for the cleanup hook + audit).
     v1.3.3: the snapshot is the BASELINE for the exit diff-close — tabs
     present here are Dre's / pre-existing and are never closed by this
     process. The own tab does not exist yet at snapshot time (it is
     created by _managed_tab right after), so "managed" in the record is
     filled in by _managed_tab once the tab exists.
+    v1.3.9 (R2-13, P0 R2-5): the old code returned early whenever
+    snapshot_taken was True, so the baseline froze at server start
+    and a tab Dre opened after that was "post-snapshot" forever —
+    which is what let the v1.3.5 unattributed rule kill it. Now the
+    snapshot is re-taken when this call starts a NEW use, i.e. when
+    snapshot_taken is True BUT navigated is False (the state
+    browser_done leaves behind). Mid-use (navigated True) the
+    baseline stays frozen, so tabs created during this use can
+    still close at exit. A re-take makes tabs_before honest per
+    session: a tab already present before the first tool call of
+    this session is baseline, so it is protected from the exit
+    diff-close AND from _tidy_tabs claiming (claims skip baseline
+    tabs).
     """
-    if _PROC["snapshot_taken"]:
+    if _PROC["snapshot_taken"] and _PROC.get("navigated"):
+        # Mid-use: baseline stays frozen for this use.
         return _load_hygiene()
     _PROC["snapshot_taken"] = True
     try:
@@ -1406,6 +1459,11 @@ def _skip_reason(tid: str, url: str, before_ids: set, pats: list,
         return "live-other"
     if owner == my_pid and not clicked and tid not in blank_ids:
         return "own-not-clicked"
+    if owner is None and tid not in blank_ids:
+        # v1.3.9 (R2-13): mirrors _cleanup_candidates — an unattributed
+        # CONTENT tab is never a close candidate anymore, so the audit
+        # log says why it survived instead of leaving it unexplained.
+        return "unattributed"
     return None
 
 
@@ -3337,6 +3395,13 @@ def tool_browser_done(args: dict) -> dict:
         _d44_release_lock()
         _PROC["navigated"] = False  # done once; exit-time cleanup must not repeat
         _PROC["own_tab"] = None
+        # v1.3.9 (R2-13): clicked is per-use state like navigated —
+        # without this reset a new session inherits clicked=True from
+        # the previous one, so _tidy_tabs in the new session's first
+        # browser_open could claim a tab Dre already had open before
+        # that session (and the exit path could then close it via the
+        # owner == my_pid and clicked rule).
+        _PROC["clicked"] = False
         return _ok(restored=out.get("restored"), closed=out.get("closed", []),
                    closed_verified=out.get("closed_verified", []),
                    still_open=out.get("still_open", []),

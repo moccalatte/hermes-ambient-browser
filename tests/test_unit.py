@@ -134,7 +134,7 @@ check("unknown tool call is an error, not a crash",
       m._handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                  "params": {"name": "browser_nope", "arguments": {}}}
                 )["result"]["isError"] is True)
-check("server version is 1.3.8", m.VERSION == "1.3.8")
+check("server version is 1.3.9", m.VERSION == "1.3.9")
 
 # ------------------------------------------------------- scroll_to_end
 # Scripted metrics: (scrollHeight, articles, body_chars, scrollY, vh).
@@ -614,9 +614,15 @@ check("cleanup candidates: dead-owner orphan included",
 check("cleanup candidates: live other process tab excluded",
       m._cleanup_candidates({"own", "t"}, set(), "own", {},
                             {LIVE_OTHER_PID: "t"}, MY_PID, True) == {"own"})
-check("cleanup candidates: unattributed new tab included (v1.3.5)",
+check("cleanup candidates: unattributed content tab NEVER included (v1.3.9)",
       m._cleanup_candidates({"own", "t"}, set(), "own", {}, {}, MY_PID,
-                            True) == {"own", "t"})
+                            True) == {"own"})
+check("cleanup candidates: unattributed content tab excluded even unclicked (v1.3.9)",
+      m._cleanup_candidates({"own", "t"}, set(), "own", {}, {}, MY_PID,
+                            False) == {"own"})
+check("cleanup candidates: unattributed blank tab still included (v1.3.9)",
+      m._cleanup_candidates({"own", "t"}, set(), "own", {}, {}, MY_PID,
+                            False, {"t"}) == {"own", "t"})
 check("cleanup candidates: unattributed new tab excluded when visible",
       m._cleanup_candidates({"own", "t"}, set(), "own", {}, {}, MY_PID,
                             True, visible_ids={"t"}) == {"own"})

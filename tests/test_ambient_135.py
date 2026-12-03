@@ -2,12 +2,15 @@
 """Unit tests for ambient-browser MCP v1.3.5 (tab hygiene — close
 before/after, Dre 2026-12-03: agents MUST close tabs before and after
 using the browser; the v1.3.3 mechanism never closed them in practice).
+v1.3.9 (R2-13, 2026-12-04): H1 rule reversed — see below.
 
 Covers, with a stubbed CDP layer (no Chrome, no network):
-  H1  _cleanup_candidates: unattributed post-snapshot background tab
-      closes (v1.3.5 rule); the currently-visible tab never closes;
-      tabs_before (Dre's) never close; tabs owned by a LIVE other
-      process never close; dead-owner orphans close; own tab closes.
+  H1  _cleanup_candidates: unattributed post-snapshot CONTENT tab
+      NEVER closes (v1.3.9 — the v1.3.5 rule that closed it killed
+      Dre's tabs, R2-5 P0); an unattributed post-snapshot BLANK still
+      closes; the currently-visible tab never closes; tabs_before
+      (Dre's) never close; tabs owned by a LIVE other process never
+      close; dead-owner orphans close; own tab closes.
   H2  _orphan_candidates: registry tab with dead owner closes; with
       unknown owner (None) closes; with live owner does not; own pid
       does not; visible tab does not.
@@ -38,12 +41,28 @@ LIVE_PID = str(os.getpid())
 
 
 class TestCleanupCandidates135(unittest.TestCase):
-    def test_unattributed_post_snapshot_background_closes(self):
+    def test_unattributed_post_snapshot_content_never_closes(self):
+        # v1.3.9 (R2-13): the v1.3.5 rule closed ANY unattributed
+        # post-snapshot background tab — and killed Dre's tabs at exit
+        # (R2-5 P0). A content tab with no owner record NEVER closes
+        # on this path anymore, clicked or not.
+        for clicked in (False, True):
+            out = m._cleanup_candidates(
+                live_ids={"t-agent", "t-keep"},
+                before_ids=set(), own_tab=None, seen={}, tabs_by_pid={},
+                my_pid=DEAD_PID, clicked=clicked, visible_ids=set())
+            self.assertNotIn("t-agent", out)
+
+    def test_unattributed_post_snapshot_blank_still_closes(self):
+        # v1.3.9: the blank/newtab exception survives — about:blank
+        # only comes from the agent path, so an unattributed blank is
+        # still agent chrome and still closes.
         out = m._cleanup_candidates(
-            live_ids={"t-agent", "t-keep"},
+            live_ids={"t-blank"},
             before_ids=set(), own_tab=None, seen={}, tabs_by_pid={},
-            my_pid=DEAD_PID, clicked=False, visible_ids=set())
-        self.assertIn("t-agent", out)
+            my_pid=DEAD_PID, clicked=False, blank_ids={"t-blank"},
+            visible_ids=set())
+        self.assertIn("t-blank", out)
 
     def test_visible_tab_never_closes(self):
         out = m._cleanup_candidates(
