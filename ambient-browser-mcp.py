@@ -8,25 +8,30 @@ them"). Plugin tools register fine on the host but never reach the agent.
 MCP servers ARE connected by the worker itself (discover_profile_mcp), so
 an MCP server is the sanctioned way to give agents deterministic tools.
 
-Tools (all deterministic, one managed tab in the persistent Chrome via CDP :9222):
-- browser_open(url): navigate the ONE managed tab (never new_tab per call).
+Tools (all deterministic, one EXCLUSIVE tab per MCP server process in the
+persistent Chrome via CDP :9222 — v1.3.3, D43):
+- browser_open(url): navigate THIS PROCESS'S OWN tab (never the shared
+  tab, never new_tab per call). Each server process (= one agent
+  session/turn) owns exactly one tab; two sessions can never steer each
+  other's page.
 - browser_wait(selector, timeout_s): poll until content appears (X's feed
   needs ~15 s after load; reading instantly returns 0 articles).
-- browser_scroll(times): scroll the managed tab, report article count.
+- browser_scroll(times): scroll your own tab, report article count.
 - browser_scroll_to_end(max_scrolls, stall_rounds): scroll until the page
   stops growing (feed exhausted) or the scroll budget runs out.
 - browser_click_post(index): open a feed post's detail page (navigates to
   the post URL — no synthetic click, works on background tabs) + replies.
-- browser_read(): title + URL + body text of the managed tab.
+- browser_read(): title + URL + body text of your own tab.
 - browser_read_replies(max_replies, expand_rounds): structured replies on
   a post detail page — expands "show more replies", scrolls, dedupes.
 - browser_click(text): click a button/link by its visible text.
 - browser_locate(text, selector): screen coordinates of an element (the
   bridge to OS-level human-input clicks — read-only, clicks nothing).
-- browser_screenshot(): PNG of the managed tab for the vision step.
-- browser_back(): go back one page in the managed tab.
+- browser_screenshot(): PNG of your own tab for the vision step.
+- browser_back(): go back one page in your own tab.
 - browser_list_tabs(): read-only list of open page tabs.
-- browser_done(): close own created tabs + restore the managed tab.
+- browser_done(): close this process's own tab + any tab that appeared
+  during its use (see Tab hygiene v1.3.3). Never touches Dre's tabs.
 - browser_point(selector): screen X Y of an element (CDP read +
   window-offset correction — never raw getBoundingClientRect).
 - browser_screenshot(): one ffmpeg x11grab frame, saved to a file
@@ -38,7 +43,7 @@ Tools (all deterministic, one managed tab in the persistent Chrome via CDP :9222
 - browser_key(key): one keyboard key (Tab/Escape/Page_Down/...).
 - browser_safe_collect(max_items, scroll_rounds): SAFE-SCRAPE collect
   (D41, v1.3.0) — feed items / replies ONLY from the live DOM already
-  rendered in the managed tab: scroll-only, no clicks, no navigation
+  rendered in your own tab: scroll-only, no clicks, no navigation
   while safe mode is on; every item stamped provenance "live-dom".
   A `url` argument or `force_expand=true` is refused while safe mode
   is on. Safe mode defaults ON (env BROWSER_SAFE_SCRAPE).
@@ -67,7 +72,7 @@ A wall is only flagged when no article/feed content loaded at all.
 
 Safe-scrape (v1.3.0, D41): safe mode is ON by default
 (BROWSER_SAFE_SCRAPE=1). Content may only come from the DOM already
-rendered in the managed tab — no direct HTTP fetch (no such tool
+rendered in your own tab — no direct HTTP fetch (no such tool
 exists), no synthetic JS (no generic eval tool exists; all JS is fixed
 server-side strings), no navigate-to-extract (browser_safe_collect
 refuses a `url` argument while safe), no reading other tabs, no clicks
@@ -77,9 +82,37 @@ provenance "live-dom" + safe_mode on every content result; the mining
 layer (mayo-mining collect, require_dom_provenance) can demand that
 stamp before storing a batch.
 
-Tab hygiene runs inside every tool call: agent-created tabs (recorded in
-STATE) are closed except the managed tab; extra about:blank tabs are
-closed; your own tabs are NEVER touched. Keep-list matches are spared.
+Tab hygiene v1.3.3 (D43, B4 — replaces the v1.1.0 shared-tab restore):
+the v1.1.0 design kept ONE managed tab for ALL server processes, guarded
+only by a state-file flock (which serializes file reads, not navigation).
+Two `-z` sessions therefore steered the same tab — proven live 2026-12-03
+(`runs/collision-repro-v132.log`): both `browser_open` calls returned
+ok=true, both `browser_read` calls returned the SAME page (false done).
+The restore guard even codified the interference
+(`_decide_restore`: "the user (or another agent) navigated it") instead
+of preventing it. v1.3.3 fixes it in code, not in prose:
+- one tab PER SERVER PROCESS (= one agent session/turn), recorded in
+  STATE as tabs{pid: tab_id}; the legacy shared `managed` id is never
+  navigated again (kept only so a rollback to v1.3.2 still finds a tab);
+- the process's tab is ACTIVATED on first use (a background tab is
+  throttled — FB feeds never hydrate there, D42 fb-deep) via
+  /json/activate/<id>;
+- on process exit (or browser_done) the process CLOSES its own tab and
+  any tab that appeared during its use and is attributable to it
+  (claimed in STATE as seen{tid: pid} when first observed after the
+  process's snapshot, only if this process clicked or the tab is blank;
+  every close is logged with URL+title). Tabs owned by DEAD processes
+  are reaped by the next _tidy_tabs. Dre's pre-existing tabs are never
+  closed (they are in tabs_before), keep-list matches are spared, and
+  the last page tab is never closed (closing it quits Chrome).
+- window default (D43): on first navigation the process checks the
+  Chrome window bounds via Browser.getWindowForTarget and enlarges a
+  small window to 1920x1053 (windowed, NOT fullscreen/maximized) —
+  env AMBIENT_BROWSER_ENFORCE_WINDOW=0 disables it,
+  AMBIENT_BROWSER_WINDOW_W/H/X/Y override the target, MIN_W/MIN_H the
+  threshold. Chrome itself is launched by chrome-dre.service with NO
+  --window-size flag, so a restored session's geometry is whatever Dre
+  last left — the MCP-side enforce is the durable default.
 
 Tab hygiene v1.1.0 (28 Nov 2026): the managed tab itself was NEVER closed or
 restored — after every session it sat on the last URL the agent left,
@@ -95,9 +128,11 @@ raw browser tool instead) nothing cleaned up either. So now:
 - new tools browser_list_tabs (read-only tab list) and browser_done
   (explicit end-of-use: close own created tabs + restore, callable by
   the model AND mirrored by the on_session_end cleanup hook).
-The managed tab itself is never closed (closing Chrome's last page tab
-quits Chrome — see clear-tabs.py, 2026-11-14), the user's tabs are never
-closed (only ids this server created), and keep-list matches are spared.
+(v1.3.3: the restore above no longer runs — each process now closes its
+OWN tab at exit, so there is no shared tab left on a random URL. The
+snapshot is still taken: tabs_before is the baseline the exit diff-close
+compares against. _decide_restore is retained as a pure function + unit
+tests only, as the record of the old guard.)
 
 Transport is pure stdlib: urllib for /json/*, a minimal WebSocket client
 (socket + struct) for CDP Runtime.evaluate / Page.navigate, and newline-
@@ -157,12 +192,36 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.2"
+VERSION = "1.3.3"
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(str(os.environ.get(name, default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+# D43 (B4): windowed-PERLUAS default. Chrome is launched by
+# chrome-dre.service with no --window-size flag, so the durable default
+# lives here: on first navigation per process, a window smaller than
+# MIN_W x MIN_H is enlarged to W x H at (X, Y), windowed (never
+# fullscreen/maximized). Env AMBIENT_BROWSER_ENFORCE_WINDOW=0 disables
+# it entirely (per-module on/off).
+WINDOW_ENFORCE = str(os.environ.get(
+    "AMBIENT_BROWSER_ENFORCE_WINDOW", "1")).strip().lower() not in (
+        "0", "false", "no", "off")
+WINDOW_MIN_W = _env_int("AMBIENT_BROWSER_WINDOW_MIN_W", 1600)
+WINDOW_MIN_H = _env_int("AMBIENT_BROWSER_WINDOW_MIN_H", 900)
+WINDOW_W = _env_int("AMBIENT_BROWSER_WINDOW_W", 1920)
+WINDOW_H = _env_int("AMBIENT_BROWSER_WINDOW_H", 1053)
+WINDOW_X = _env_int("AMBIENT_BROWSER_WINDOW_X", 0)
+WINDOW_Y = _env_int("AMBIENT_BROWSER_WINDOW_Y", 27)
 
 # ------------------------------------------------------- safe-scrape (D41)
 # Operational definition (enforced in CODE, not just skill prose):
-#   ALLOWED (safe mode ON): reading the DOM already rendered in the
-#   managed tab; scrolling the browser itself performs (window.scrollBy
+#   ALLOWED (safe mode ON): reading the DOM already rendered in your
+#   own tab; scrolling the browser itself performs (window.scrollBy
 #   / physical wheel) so the site loads more on its own; reading
 #   replies that are already loaded; reading title / URL / counts.
 #   FORBIDDEN in safe mode:
@@ -179,7 +238,7 @@ VERSION = "1.3.2"
 #         browser_safe_collect NEVER navigates while safe mode is on; a
 #         `url` argument is refused outright (open the page first with
 #         browser_open, then collect from the tab).
-#     F4  Reading other tabs / the user's tabs — only the managed tab is
+#     F4  Reading other tabs / the user's tabs — only your own tab is
 #         ever read; _tidy_tabs closes agent tabs but never reads them.
 #     F5  Synthetic clicks to force-load hidden content — safe_collect
 #         never clicks; it only scrolls and reads what is rendered.
@@ -440,7 +499,7 @@ def _new_tab(url: str = "about:blank") -> dict:
             return json.load(r)
 
 
-# ------------------------------------------------------------- managed tab
+# ------------------------------------------------------------- own tab (v1.3.3)
 @contextlib.contextmanager
 def _state_lock():
     """Exclusive lock for state-file read/modify/write.
@@ -470,7 +529,12 @@ def _load_state() -> dict:
             return json.loads(STATE_FILE.read_text())
     except Exception:
         pass
-    return {"managed": None, "created": []}
+    # v1.3.3 state: "managed" is the LEGACY shared tab (never navigated
+    # anymore, kept for rollback); "tabs" maps pid -> that process's own
+    # tab; "seen" maps tab id -> pid that first observed it appear after
+    # its snapshot (attribution for the exit diff-close); "created" is
+    # the union of agent-created tab ids.
+    return {"managed": None, "created": [], "tabs": {}, "seen": {}}
 
 
 def _save_state(state: dict) -> None:
@@ -481,55 +545,250 @@ def _save_state(state: dict) -> None:
         pass
 
 
+def _pid_alive(pid) -> bool:
+    """True if a pid is a live process (a dead owner's tabs may be reaped)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _own_tab_id() -> str | None:
+    """This process's tab id from memory, else from shared STATE."""
+    tid = _PROC.get("own_tab")
+    if tid:
+        return tid
+    try:
+        tabs = _load_state().get("tabs") or {}
+        return tabs.get(str(os.getpid()))
+    except Exception:
+        return None
+
+
+def _activate_tab(tid: str) -> bool:
+    """Bring a tab to front (background tabs are throttled: feeds never
+    hydrate there). Best-effort HTTP endpoint, no websocket needed."""
+    try:
+        req = urllib.request.Request(CDP + "/json/activate/" + tid)
+        urllib.request.urlopen(req, timeout=5).read()
+        return True
+    except Exception as e:
+        _log(f"activate tab failed: {e}")
+        return False
+
+
+def _browser_ws_url() -> str | None:
+    try:
+        with urllib.request.urlopen(CDP + "/json/version", timeout=5) as r:
+            return json.load(r).get("webSocketDebuggerUrl")
+    except Exception:
+        return None
+
+
+def _window_needs_enlarge(width: int, height: int) -> bool:
+    """Pure: enlarge only when the window is smaller than the threshold."""
+    return width < WINDOW_MIN_W or height < WINDOW_MIN_H
+
+
+def _ensure_large_window(tab: dict) -> None:
+    """D43: windowed-PERLUAS default, once per process, on first use.
+
+    No --window-size flag exists at Chrome launch (chrome-dre.service),
+    so a restored session can come back small. If the window is smaller
+    than WINDOW_MIN_W x WINDOW_MIN_H, resize it to WINDOW_W x WINDOW_H
+    at (WINDOW_X, WINDOW_Y) in normal (windowed) state — never
+    fullscreen/maximized. No-op when already large. Never shrinks.
+    """
+    if not WINDOW_ENFORCE or _PROC.get("window_checked"):
+        return
+    _PROC["window_checked"] = True
+    try:
+        ws = _browser_ws_url()
+        if not ws:
+            return
+        info = _cdp_call(ws, "Browser.getWindowForTarget",
+                         {"targetId": tab.get("id")}, timeout=10.0)
+        bounds = (info or {}).get("bounds", {}) or {}
+        w = int(bounds.get("width") or 0)
+        h = int(bounds.get("height") or 0)
+        if not _window_needs_enlarge(w, h):
+            _log(f"window already large {w}x{h}, no resize")
+            return
+        _cdp_call(ws, "Browser.setWindowBounds",
+                  {"windowId": info.get("windowId"),
+                   "bounds": {"left": WINDOW_X, "top": WINDOW_Y,
+                              "width": WINDOW_W, "height": WINDOW_H,
+                              "windowState": "normal"}},
+                  timeout=10.0)
+        _log(f"window enlarged {w}x{h} -> {WINDOW_W}x{WINDOW_H} "
+             f"(windowed, at {WINDOW_X},{WINDOW_Y})")
+    except Exception as e:
+        _log(f"window enforce failed: {e}")
+
+
+def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
+                        seen: dict, tabs_by_pid: dict, my_pid: str,
+                        clicked: bool, blank_ids: set | None = None) -> set:
+    """Pure: which tab ids may this process close at exit?
+
+    - its own tab: always (it created it);
+    - a tab that appeared after its snapshot AND is attributed to it
+      (seen[tid] == my_pid) AND (this process clicked — the only way it
+      could have opened a tab — or the tab is blank/newtab, which can
+      only be agent chrome);
+    - a tab attributed to a DEAD process (orphan: its owner crashed
+      before cleanup; nobody else will ever close it).
+    Never: tabs from before (Dre's), tabs owned by a LIVE other process,
+    tabs with no attribution at all.
+    """
+    blank_ids = blank_ids or set()
+    out = set()
+    live_other = {tid for pid, tid in (tabs_by_pid or {}).items()
+                  if pid != my_pid and _pid_alive(pid)}
+    for tid in live_ids:
+        # Own tab FIRST: it may sit in before_ids when a tool created
+        # the tab before the snapshot ran (safe_collect flow) — it must
+        # still close at exit.
+        if own_tab and tid == own_tab:
+            out.add(tid)
+            continue
+        if tid in before_ids or tid in live_other:
+            continue
+        owner = (seen or {}).get(tid)
+        if owner == my_pid and (clicked or tid in blank_ids):
+            out.add(tid)
+        elif owner is not None and not _pid_alive(owner):
+            out.add(tid)
+    return out
+
+
 def _managed_tab() -> dict:
-    """The agent's ONE tab: reuse it across calls, create it if missing."""
+    """THIS process's OWN tab: one tab per MCP server process.
+
+    A server process is spawned per agent session/turn, so one tab per
+    process == one tab per session: two sessions can never steer each
+    other's page (the v1.3.2 collision). The tab is recorded in STATE
+    as tabs{pid: tab_id} under the state lock; the legacy shared
+    `managed` id is NEVER navigated anymore. Reused across calls of
+    this process; recreated if it was closed externally.
+    """
+    own = _PROC.get("own_tab")
+    if own:
+        pages = _list_pages()
+        for t in pages:
+            if t.get("id") == own:
+                return t
+        _PROC["own_tab"] = None
     with _state_lock():
         state = _load_state()
         pages = _list_pages()
         by_id = {t.get("id"): t for t in pages}
-        mid = state.get("managed")
-        if mid and mid in by_id:
-            return by_id[mid]
+        pid = str(os.getpid())
+        tabs = state.get("tabs") or {}
+        tid = tabs.get(pid)
+        if tid and tid in by_id:
+            _PROC["own_tab"] = tid
+            return by_id[tid]
         tab = _new_tab("about:blank")
-        state["managed"] = tab.get("id")
+        tid = tab.get("id")
+        tabs[pid] = tid
+        state["tabs"] = tabs
         state.setdefault("created", [])
-        if tab.get("id") not in state["created"]:
-            state["created"].append(tab.get("id"))
+        if tid not in state["created"]:
+            state["created"].append(tid)
         _save_state(state)
+        _PROC["own_tab"] = tid
+        if tid not in _PROC["created_here"]:
+            _PROC["created_here"].append(tid)
+        _log(f"own tab {tid} created for pid {pid} "
+             f"(legacy shared managed={state.get('managed')!r} untouched)")
         return tab
 
 
 def _tidy_tabs() -> int:
-    """Close agent-created tabs except the managed one + spare blanks.
+    """Reap agent tabs whose owner process is DEAD + spare blanks.
 
-    Never touches your own tabs: only ids recorded in STATE (created by
-    these tools) and surplus about:blank tabs. Keep-list matches spared.
+    v1.3.3: never closes the legacy shared managed tab, never closes
+    this process's own tab (it is still in use), never closes a tab
+    owned by a LIVE other process. Also CLAIMS newly-appeared tabs for
+    the exit diff-close: a tab first seen after this process's snapshot
+    is recorded in STATE as seen{tid: pid} — but only if this process
+    clicked (the only way it could have opened a tab) or the tab is
+    blank/newtab. A tab Dre opens mid-turn is therefore not claimed
+    unless this process also clicked in the same turn; every close is
+    logged with URL+title so a mistaken close stays visible.
     """
     try:
         with _state_lock():
             state = _load_state()
-            managed = state.get("managed")
+            legacy_managed = state.get("managed")
+            tabs_map = state.get("tabs") or {}
+            seen = state.get("seen") or {}
             created = set(state.get("created") or [])
             pats = _keep_patterns()
             pages = _list_pages()
-            live = {t.get("id") for t in pages}
+            live = {t.get("id"): t for t in pages}
+            my_pid = str(os.getpid())
+            own = _PROC.get("own_tab")
+            # Claim newly-appeared tabs (attribution for exit cleanup).
+            if _PROC.get("snapshot_taken"):
+                before = set(_PROC.get("tabs_before") or [])
+                for tid, t in live.items():
+                    if tid in before or tid in seen:
+                        continue
+                    url = t.get("url", "")
+                    if _PROC.get("clicked") or url in ("about:blank", "chrome://newtab/"):
+                        seen[tid] = my_pid
+            seen = {tid: pid for tid, pid in seen.items() if tid in live}
+            # Owners: tabs_map pid->tid inverted, plus seen tid->pid.
+            owner_of = {}
+            for pid, tid in tabs_map.items():
+                owner_of[tid] = pid
+            for tid, pid in seen.items():
+                owner_of.setdefault(tid, pid)
             closed = 0
             blanks = [t for t in pages if t.get("url") in ("about:blank", "chrome://newtab/")]
-            for t in pages:
-                tid = t.get("id")
+            for tid, t in list(live.items()):
                 url = t.get("url", "")
-                if tid == managed:
+                if tid == own or tid == legacy_managed:
                     continue
                 if any(p in url for p in pats):
                     continue
-                is_agent = tid in created
+                owner = owner_of.get(tid)
+                is_dead_owner = (owner is not None and owner != my_pid
+                                 and not _pid_alive(owner))
                 is_spare_blank = url in ("about:blank", "chrome://newtab/") and len(blanks) - closed > 1
-                if is_agent or is_spare_blank:
+                if is_dead_owner or is_spare_blank:
+                    if len(live) - closed <= 1:
+                        _log(f"tidy close skipped (last page tab): {tid}")
+                        break
                     if _close_target(tid):
                         closed += 1
-            state["created"] = [i for i in created if i in live and i != managed]
-            if managed and managed in live and managed not in state["created"]:
-                state["created"].append(managed)
+                        _log(f"tidy closed dead-owner tab {url!r} "
+                             f"(owner pid {owner})")
+                        live.pop(tid, None)
+            # Prune dead records: drop tabs/seen/created entries whose tab
+            # is gone, and drop tabs entries of dead pids.
+            tabs_map = {pid: tid for pid, tid in tabs_map.items()
+                        if tid in live and _pid_alive(pid)}
+            state["tabs"] = tabs_map
+            state["seen"] = seen
+            state["created"] = [i for i in created
+                                if i in live and i != legacy_managed]
+            if legacy_managed and legacy_managed in live \
+                    and legacy_managed not in state["created"]:
+                state["created"].append(legacy_managed)
             _save_state(state)
             return closed
     except Exception as e:
@@ -540,12 +799,19 @@ def _tidy_tabs() -> int:
 # ------------------------------------------------------- tab hygiene v1.1.0
 # Per-process use record (in memory; the shared HYGIENE_FILE is the audit
 # trail + the handoff to the on_session_end cleanup hook).
+# v1.3.3: "own_tab" is this process's exclusive tab; "tabs_before" is the
+# baseline the exit diff-close compares against; "clicked" gates
+# attribution of tabs that appear mid-use (only a click can open one).
 _PROC = {
     "snapshot_taken": False,
-    "restore_url": None,      # managed tab URL before this process's first navigation
+    "restore_url": None,      # own tab URL at snapshot (audit only now)
     "restore_title": None,
-    "navigated": False,       # this process navigated the managed tab at all
-    "created_here": [],       # tab ids this process created (usually just managed)
+    "navigated": False,       # this process navigated its own tab at all
+    "created_here": [],       # tab ids this process created (its own tab)
+    "own_tab": None,          # v1.3.3: this process's exclusive tab id
+    "tabs_before": [],        # v1.3.3: tab ids present at snapshot
+    "clicked": False,         # v1.3.3: this process clicked (may open tabs)
+    "window_checked": False,  # v1.3.3: window-size enforce ran once
 }
 
 
@@ -578,6 +844,11 @@ def _snapshot_tabs() -> dict:
 
     Idempotent per process. Never closes anything. Returns the record
     (also persisted to HYGIENE_FILE for the cleanup hook + audit).
+    v1.3.3: the snapshot is the BASELINE for the exit diff-close — tabs
+    present here are Dre's / pre-existing and are never closed by this
+    process. The own tab does not exist yet at snapshot time (it is
+    created by _managed_tab right after), so "managed" in the record is
+    filled in by _managed_tab once the tab exists.
     """
     if _PROC["snapshot_taken"]:
         return _load_hygiene()
@@ -586,29 +857,29 @@ def _snapshot_tabs() -> dict:
         with _state_lock():
             state = _load_state()
             pages = _list_pages()
-            managed = state.get("managed")
-            restore_url = _managed_url_from_list(pages, managed)
+            own = _PROC.get("own_tab")
             rec = {
                 "taken_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "pid": os.getpid(),
-                "managed": managed,
-                "restore_url": restore_url,
+                "managed": own,
+                "restore_url": _managed_url_from_list(pages, own),
                 "restore_title": next(
-                    (t.get("title", "") for t in pages if t.get("id") == managed), ""),
+                    (t.get("title", "") for t in pages if t.get("id") == own), ""),
                 "tabs_before": [
                     {"id": t.get("id"), "url": t.get("url", ""), "title": t.get("title", "")}
                     for t in pages
                 ],
                 "created_by_agent": list(state.get("created") or []),
-                "last_agent_url": restore_url,
+                "last_agent_url": _managed_url_from_list(pages, own),
                 "last_agent_at": None,
                 "consumed_at": None,
             }
             _save_hygiene(rec)
-        _PROC["restore_url"] = restore_url
+        _PROC["tabs_before"] = [t["id"] for t in rec["tabs_before"]]
+        _PROC["restore_url"] = rec["restore_url"]
         _PROC["restore_title"] = rec["restore_title"]
         _log(f"hygiene snapshot {len(rec['tabs_before'])} tabs "
-             f"managed={managed} restore_url={restore_url!r}")
+             f"(own tab not created yet)")
         return rec
     except Exception as e:
         _log(f"hygiene snapshot failed: {e}")
@@ -616,22 +887,22 @@ def _snapshot_tabs() -> dict:
 
 
 def _note_current_url() -> None:
-    """After a tool call: record what URL NAO last left the managed tab on.
-
-    Best-effort, one /json/list GET. This is the user-intervened guard:
-    restore only runs while the tab still shows last_agent_url.
+    """After a tool call: record what URL this process last left its OWN
+    tab on. Best-effort, one /json/list GET. (v1.3.3: own tab, not the
+    legacy shared tab — the shared tab is never navigated anymore.)
     """
     try:
-        with _state_lock():
-            state = _load_state()
-            pages = _list_pages()
-            url = _managed_url_from_list(pages, state.get("managed"))
-            if url:
-                rec = _load_hygiene()
-                rec["last_agent_url"] = url
-                rec["last_agent_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                rec["last_pid"] = os.getpid()
-                _save_hygiene(rec)
+        own = _own_tab_id()
+        if not own:
+            return
+        pages = _list_pages()
+        url = _managed_url_from_list(pages, own)
+        if url:
+            rec = _load_hygiene()
+            rec["last_agent_url"] = url
+            rec["last_agent_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rec["last_pid"] = os.getpid()
+            _save_hygiene(rec)
     except Exception:
         pass
 
@@ -640,11 +911,11 @@ def _decide_restore(current_url: str | None, last_agent_url: str | None,
                     restore_url: str | None) -> str | None:
     """Pure restore decision. Returns the URL to navigate back to, or None.
 
-    - No restore point -> None (nothing to restore to).
-    - Tab already at the restore point -> None (nothing to do).
-    - Tab no longer shows last_agent_url -> None: the user (or another agent)
-      navigated it after the agent — touching it would yank a tab the user is using.
-    - Otherwise -> restore_url.
+    LEGACY (v1.1.0 shared-tab era) — retained as a pure function + unit
+    tests only. v1.3.3 no longer navigates any tab back: each process
+    CLOSES its own tab at exit, so no shared tab is ever left on a
+    random URL, and the "another agent navigated it" case cannot happen
+    (each session has its own tab).
     """
     if not restore_url:
         return None
@@ -656,65 +927,65 @@ def _decide_restore(current_url: str | None, last_agent_url: str | None,
 
 
 def _restore_on_exit() -> dict:
-    """End of this server process (stdin closed): close own tabs + restore.
+    """End of this server process (stdin closed) or browser_done: close
+    this process's OWN tab + tabs attributable to it that appeared
+    during its use (see _cleanup_candidates). v1.3.3: NO restore
+    navigation — there is no shared tab to restore anymore; the legacy
+    shared managed tab is never touched.
 
-    Only runs if this process actually navigated. Never closes the managed
-    tab itself, never closes the user's tabs (only ids in created_here / the
-    shared created list), never closes a keep-list match, and never closes
-    the last remaining page tab (Chrome quits — clear-tabs.py, 2026-11-14).
-    Returns a summary dict; everything is logged.
+    Only runs if this process created/used a tab at all. Never closes
+    Dre's tabs (they are in tabs_before), never closes a keep-list
+    match, never closes a tab owned by a LIVE other process, and never
+    closes the last remaining page tab (closing it quits Chrome —
+    clear-tabs.py, 2026-11-14). Every close is logged with URL+title.
+    Returns a summary dict; "restored" stays None for compat.
     """
     out = {"restored": None, "closed": [], "skipped": None}
-    if not _PROC["navigated"]:
+    own = _PROC.get("own_tab")
+    if not own and not _PROC.get("navigated"):
         return out
     try:
         with _state_lock():
             state = _load_state()
-            managed = state.get("managed")
             pats = _keep_patterns()
             pages = _list_pages()
             live = {t.get("id"): t for t in pages}
-            current_url = _managed_url_from_list(pages, managed)
-            rec = _load_hygiene()
-            last_agent = rec.get("last_agent_url")
-            restore_url = _PROC["restore_url"] or rec.get("restore_url")
-            target = _decide_restore(current_url, last_agent, restore_url)
-            if target and managed in live:
-                try:
-                    _cdp_call(live[managed]["webSocketDebuggerUrl"],
-                              "Page.navigate", {"url": target}, timeout=15.0)
-                    out["restored"] = target
-                    _log(f"hygiene restore managed tab -> {target!r} "
-                         f"(was {current_url!r})")
-                except Exception as e:
-                    out["skipped"] = f"navigate failed: {e}"
-                    _log(f"hygiene restore FAILED: {e}")
-            elif restore_url:
-                reason = ("already at restore point" if current_url == restore_url
-                          else "user changed tab since agent use "
-                               f"(now {current_url!r}, last agent {last_agent!r})")
-                out["skipped"] = reason
-                _log(f"hygiene restore skipped: {reason}")
-            else:
-                out["skipped"] = "no restore point (managed tab did not exist pre-use)"
-                _log("hygiene restore skipped: no restore point")
-            # Close tabs THIS process created, except managed / keep-list.
-            # The last-page-tab spare rule: keep at least one page alive.
-            created = set(_PROC["created_here"]) | set(state.get("created") or [])
-            created.discard(managed)
-            n_pages = len([t for t in pages if t.get("type") == "page"])
-            for tid in sorted(created):
+            before = set(_PROC.get("tabs_before") or [])
+            if not before:
+                rec0 = _load_hygiene()
+                before = {t.get("id") for t in rec0.get("tabs_before") or []}
+            blanks = {tid for tid, t in live.items()
+                      if t.get("url") in ("about:blank", "chrome://newtab/")}
+            cands = _cleanup_candidates(
+                set(live), before, own, state.get("seen") or {},
+                state.get("tabs") or {}, str(os.getpid()),
+                bool(_PROC.get("clicked")), blanks)
+            n_pages = len(pages)
+            for tid in sorted(cands):
                 t = live.get(tid)
                 if t is None:
                     continue
                 if any(p in (t.get("url") or "") for p in pats):
+                    _log(f"exit close skipped (keep-list): {tid}")
                     continue
                 if n_pages - len(out["closed"]) <= 1:
-                    _log(f"hygiene close skipped (last page tab): {tid}")
+                    out["skipped"] = "last page tab spared"
+                    _log(f"exit close skipped (last page tab): {tid}")
                     break
                 if _close_target(tid):
                     out["closed"].append(t.get("url", tid))
-                    _log(f"hygiene closed own tab {t.get('url', tid)!r}")
+                    _log(f"exit closed tab {t.get('url', tid)!r} "
+                         f"title={t.get('title', '')[:60]!r}")
+            # Drop this process's records (its tab is closed; its seen
+            # claims die with it — claimed tabs it did not close stay
+            # attributed to a now-dead pid, so the next tidy reaps them).
+            tabs_map = state.get("tabs") or {}
+            tabs_map.pop(str(os.getpid()), None)
+            state["tabs"] = tabs_map
+            state["created"] = [i for i in (state.get("created") or [])
+                                if i in live and i != own]
+            _save_state(state)
+            rec = _load_hygiene()
             rec["consumed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             _save_hygiene(rec)
     except Exception as e:
@@ -1251,15 +1522,20 @@ def tool_browser_open(args: dict) -> dict:
         if blocked:
             return _fail(blocked)
         _tidy_tabs()
-        _snapshot_tabs()  # hygiene v1.1.0: record pre-use tabs + restore point
+        _snapshot_tabs()  # hygiene: record pre-use tab baseline (v1.3.3)
         tab = _managed_tab()
         if tab.get("id") and tab["id"] not in _PROC["created_here"]:
             _PROC["created_here"].append(tab["id"])
+        # D43: this process's tab is EXCLUSIVE — bring it to front (a
+        # background tab is throttled, feeds never hydrate) and enlarge
+        # a small window to the windowed-PERLUAS default, once per process.
+        _activate_tab(tab["id"])
+        _ensure_large_window(tab)
         info = _navigate_and_wait(tab, url)
         _PROC["navigated"] = True
         _note_current_url()
-        note = ("Opened in the agent's managed tab (the persistent "
-                "Chrome).")
+        note = ("Opened in this session's OWN tab (exclusive to this "
+                "agent session — no other session can steer it).")
         if info.get("redirected"):
             note += (f" NOTE: the requested URL redirected to "
                      f"{info['url']} — answer from the page actually "
@@ -1626,7 +1902,7 @@ def tool_browser_locate(args: dict) -> dict:
 
 
 def tool_browser_screenshot(args: dict) -> dict:
-    """PNG screenshot of the managed tab, saved to a file.
+    """PNG screenshot of your own tab, saved to a file.
 
     v1.2.0. The vision step of the fallback ladder needs a picture of
     the page — ffmpeg x11grab needs a shell + DISPLAY, which a Discord
@@ -1713,6 +1989,7 @@ def tool_browser_click(args: dict) -> dict:
         if clicked == "DISABLED":
             return _fail(f"browser_click: '{text}' is disabled on this page right now (e.g. a send button with an empty prompt box) — fill the field first, or use another way to submit")
         time.sleep(1.5)
+        _PROC["clicked"] = True  # a click can open a new tab (target=_blank)
         url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
         return _ok(clicked=clicked, url=url)
     except Exception as e:
@@ -1786,12 +2063,13 @@ def tool_browser_back(args: dict) -> dict:
 def tool_browser_list_tabs(args: dict) -> dict:
     """Read-only: list Chrome page tabs (id, url, title, managed flag).
 
-    Hygiene v1.1.0. Closes nothing, navigates nothing — the model (or a
-    diagnostic) can see which tabs exist before deciding anything.
+    Hygiene v1.3.3: "managed" is THIS process's own exclusive tab (the
+    one its tools read/navigate). Closes nothing, navigates nothing,
+    creates no tab — the model (or a diagnostic) can see which tabs
+    exist before deciding anything.
     """
     try:
-        state = _load_state()
-        managed = state.get("managed")
+        managed = _own_tab_id() or _load_state().get("managed")
         tabs = [{
             "id": t.get("id"),
             "url": t.get("url", ""),
@@ -1804,18 +2082,19 @@ def tool_browser_list_tabs(args: dict) -> dict:
 
 
 def tool_browser_done(args: dict) -> dict:
-    """Explicit end-of-use: close own created tabs + restore managed tab.
-
-    Hygiene v1.1.0. Call this when the browsing task is finished — but
-    you do NOT have to remember: the server runs the same cleanup when
-    its process exits, and the on_session_end hook runs it at turn end.
-    Never closes the user's tabs or the managed tab itself; restore is
-    skipped if the user navigated the tab after the agent (see _decide_restore).
+    """Explicit end-of-use: close this process's OWN tab + tabs that
+    appeared during its use and are attributable to it (see
+    _cleanup_candidates). The server runs the same cleanup when its
+    process exits, and the on_session_end hook runs it at turn end.
+    Never closes Dre's tabs (in tabs_before), never a keep-list match,
+    never a tab owned by a live other process. v1.3.3: no restore
+    navigation — the shared tab is gone; each session closes its own.
     """
     try:
         _tidy_tabs()
         out = _restore_on_exit()
-        _PROC["navigated"] = False  # done once; exit-time restore must not repeat
+        _PROC["navigated"] = False  # done once; exit-time cleanup must not repeat
+        _PROC["own_tab"] = None
         return _ok(restored=out.get("restored"), closed=out.get("closed", []),
                    skipped=out.get("skipped"))
     except Exception as e:
@@ -2015,6 +2294,7 @@ def tool_browser_human_click(args: dict) -> dict:
         _human_ledger("browser_human_click", a, url, res["ok"])
         if not res["ok"]:
             return _fail(res["error"])
+        _PROC["clicked"] = True  # a physical click can open a new tab
         time.sleep(1.5)
         return _ok(x=x, y=y, label=label, url=_managed_url(),
                    note="Physical click done. Verify with browser_read — "
@@ -2137,7 +2417,7 @@ def tool_browser_safe_mode(args: dict) -> dict:
     return _ok(safe_mode=bool(SAFE_MODE), source=_SAFE_MODE_SOURCE,
                default=True,
                note=("Safe mode ON (default): content comes only from the "
-                     "live DOM of the managed tab — no direct HTTP fetch, "
+                     "live DOM of your own tab — no direct HTTP fetch, "
                      "no synthetic JS, no navigate-to-extract, no clicks "
                      "to force-load hidden content. "
                      "Set BROWSER_SAFE_SCRAPE=0 to turn it off "
@@ -2175,7 +2455,7 @@ def tool_browser_safe_collect(args: dict) -> dict:
             return _fail(
                 "browser_safe_collect: safe mode refuses navigate-to-"
                 "extract — open the page first with browser_open, then "
-                "collect from the managed tab (no `url` argument)")
+                "collect from your own tab (no `url` argument)")
         if safe and force_expand:
             return _fail(
                 "browser_safe_collect: safe mode refuses force_expand — "
@@ -2334,7 +2614,7 @@ TOOLS = [
             "url": {"type": "string", "description": "Full https URL to open, e.g. https://x.com/home"},
         },
         "required": ["url"],
-    }, "USE THIS FIRST for any web browsing — open a web page in the agent's ONE managed browser tab (the persistent Chrome, already logged in). Use this to open X, Threads, Facebook, or any page — do NOT use browser_exec or browser_cdp, and do not open new tabs yourself. Arguments: url (full https URL, required). Returns the page title and URL after load, plus wall (none/login/captcha/challenge/rate_limit/error): if wall is not none, the page is blocked — report the block, do not invent content."),
+    }, "USE THIS FIRST for any web browsing — open a web page in this session's OWN browser tab (exclusive to this agent session; no other session can steer it). The persistent Chrome is already logged in. Use this to open X, Threads, Facebook, or any page — do NOT use browser_exec or browser_cdp, and do not open new tabs yourself. Arguments: url (full https URL, required). Returns the page title and URL after load, plus wall (none/login/captcha/challenge/rate_limit/error): if wall is not none, the page is blocked — report the block, do not invent content."),
     ("browser_wait", tool_browser_wait, {
         "type": "object",
         "properties": {
@@ -2342,7 +2622,7 @@ TOOLS = [
             "timeout_s": {"type": "number", "description": "Max seconds to wait (default 30)"},
         },
         "required": [],
-    }, "Wait until page content appears in the managed tab. Feeds like X load their posts seconds AFTER the page loads, so ALWAYS call this after browser_open before reading or clicking — otherwise you will see an empty page and wrongly conclude there is a login wall. Arguments: selector (CSS selector, default 'article'), timeout_s (default 30). On Threads the feed items are NOT <article> elements — wait on 'a[href*=\"/post/\"]' there instead. On YouTube wait on 'a[href*=\"/watch?\"]'; on Facebook on 'div[role=\"article\"]'. Returns how many matches were found, plus wall when nothing matched (login/captcha/challenge/rate_limit/error) so you know WHY it is empty."),
+    }, "Wait until page content appears in your own tab. Feeds like X load their posts seconds AFTER the page loads, so ALWAYS call this after browser_open before reading or clicking — otherwise you will see an empty page and wrongly conclude there is a login wall. Arguments: selector (CSS selector, default 'article'), timeout_s (default 30). On Threads the feed items are NOT <article> elements — wait on 'a[href*=\"/post/\"]' there instead. On YouTube wait on 'a[href*=\"/watch?\"]'; on Facebook on 'div[role=\"article\"]'. Returns how many matches were found, plus wall when nothing matched (login/captcha/challenge/rate_limit/error) so you know WHY it is empty."),
     ("browser_scroll", tool_browser_scroll, {
         "type": "object",
         "properties": {
@@ -2350,7 +2630,7 @@ TOOLS = [
             "pause_s": {"type": "number", "description": "Seconds to pause between scrolls"},
         },
         "required": [],
-    }, "Scroll the managed browser tab down to load more feed posts. Arguments: times (how many viewport scrolls, default 1), pause_s (pause between scrolls, default 1.5). Returns the number of posts (articles) now on the page."),
+    }, "Scroll your own tab down to load more feed posts. Arguments: times (how many viewport scrolls, default 1), pause_s (pause between scrolls, default 1.5). Returns the number of posts (articles) now on the page."),
     ("browser_scroll_to_end", tool_browser_scroll_to_end, {
         "type": "object",
         "properties": {
@@ -2359,7 +2639,7 @@ TOOLS = [
             "pause_s": {"type": "number", "description": "Seconds to pause between scrolls (default 1.5)"},
         },
         "required": [],
-    }, "Scroll the managed tab until the feed is exhausted (reached_end=true) or the scroll budget runs out — use this when you need ALL of a feed instead of a fixed number of scrolls. Stops on its own when nothing new loads for stall_rounds scrolls, so it cannot loop forever. Arguments: max_scrolls (default 20), stall_rounds (default 3), pause_s (default 1.5). Returns scrolled, reached_end, articles, body_chars."),
+    }, "Scroll your own tab until the feed is exhausted (reached_end=true) or the scroll budget runs out — use this when you need ALL of a feed instead of a fixed number of scrolls. Stops on its own when nothing new loads for stall_rounds scrolls, so it cannot loop forever. Arguments: max_scrolls (default 20), stall_rounds (default 3), pause_s (default 1.5). Returns scrolled, reached_end, articles, body_chars."),
     ("browser_click_post", tool_browser_click_post, {
         "type": "object",
         "properties": {
@@ -2381,7 +2661,7 @@ TOOLS = [
             "max_chars": {"type": "integer", "description": "Max characters of body text to return"},
         },
         "required": [],
-    }, "Read the current page in the managed browser tab: URL, title, and body text. Use after browser_open/browser_wait/browser_scroll to see what is on the page. Arguments: max_chars (default 4000). The result also carries wall (none/login/captcha/challenge/rate_limit/error): if wall is not none, the page is blocked — report the block, do not invent content."),
+    }, "Read the current page in your own tab: URL, title, and body text. Use after browser_open/browser_wait/browser_scroll to see what is on the page. Arguments: max_chars (default 4000). The result also carries wall (none/login/captcha/challenge/rate_limit/error): if wall is not none, the page is blocked — report the block, do not invent content."),
     ("browser_safe_collect", tool_browser_safe_collect, {
         "type": "object",
         "properties": {
@@ -2392,7 +2672,7 @@ TOOLS = [
             "force_expand": {"type": "boolean", "description": "ONLY when safe mode is off: click the page's 'show more' buttons (refused when safe mode is on)"},
         },
         "required": [],
-    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in the managed tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. On Facebook each item also carries author_name (the PERSON who posted), group_name / group_slug when it is a group post (empty otherwise — never guessed). Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, author_name, group_name, group_slug, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
+    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in your own tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. On Facebook each item also carries author_name (the PERSON who posted), group_name / group_slug when it is a group post (empty otherwise — never guessed). Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, author_name, group_name, group_slug, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
     ("browser_safe_mode", tool_browser_safe_mode, {
         "type": "object",
         "properties": {
@@ -2483,12 +2763,12 @@ TOOLS = [
         "type": "object",
         "properties": {},
         "required": [],
-    }, "List the Chrome page tabs (URL + title each, flagged which one is the agent's managed tab). Read-only: closes nothing, navigates nothing. Use it to see what is open before/after browsing."),
+    }, "List the Chrome page tabs (URL + title each, flagged which one is this session's OWN tab). Read-only: closes nothing, navigates nothing, creates no tab. Use it to see what is open before/after browsing — after your turn the list must match the list from before it."),
     ("browser_done", tool_browser_done, {
         "type": "object",
         "properties": {},
         "required": [],
-    }, "Finish browsing: close tabs the agent created and return the managed tab to the page it showed before this browsing session (skipped automatically if the user has used the tab since). Call this when the browsing task is done — cleanup also runs automatically when the browser session ends, so this is a courtesy, not a requirement."),
+    }, "Finish browsing: close this session's OWN tab plus any tab that appeared during its use and is attributable to it; Dre's pre-existing tabs are never touched. Call this when the browsing task is done — cleanup also runs automatically when the browser session ends, so this is a courtesy, not a requirement."),
 ]
 
 _HANDLERS = {name: fn for name, fn, _, _ in TOOLS}
@@ -2583,13 +2863,13 @@ def main() -> None:
             if resp is not None:
                 _send(resp)
     finally:
-        # Hygiene v1.1.0: stdin closed = end of this server's use.
-        # Restore the managed tab / close own tabs (guarded: skipped if
-        # the user touched the tab since, or if this process never navigated).
+        # Hygiene v1.3.3: stdin closed = end of this server's use.
+        # Close this process's own tab + attributable tabs (never
+        # Dre's tabs, never a live other process's tab).
         try:
             _restore_on_exit()
         except Exception as e:
-            _log(f"exit restore failed: {e}")
+            _log(f"exit cleanup failed: {e}")
         _log("stdin closed, exiting")
 
 

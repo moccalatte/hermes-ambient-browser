@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser-mcp.py v1.3.1 — no Chrome needed.
+"""Unit tests for ambient-browser-mcp.py v1.3.3 — no Chrome needed.
 
 CDP is stubbed out (module globals are monkeypatched); the pure
 functions (wall detection, YouTube helpers, restore decision) and the
@@ -39,6 +39,15 @@ _real_sleep = time.sleep
 time.sleep = lambda s: None
 
 # Stub tab hygiene + managed tab (no CDP in unit tests).
+# Keep the REAL functions for the D43 section at the end.
+REAL_MANAGED_TAB = m._managed_tab
+REAL_TIDY_TABS = m._tidy_tabs
+REAL_SNAPSHOT_TABS = m._snapshot_tabs
+REAL_RESTORE_ON_EXIT = m._restore_on_exit
+REAL_LIST_PAGES = m._list_pages
+REAL_NEW_TAB = m._new_tab
+REAL_CLOSE_TARGET = m._close_target
+REAL_LOAD_STATE = m._load_state
 m._tidy_tabs = lambda: 0
 m._managed_tab = lambda: {"id": "tab1",
                           "webSocketDebuggerUrl": "ws://127.0.0.1:9222/x"}
@@ -125,7 +134,7 @@ check("unknown tool call is an error, not a crash",
       m._handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                  "params": {"name": "browser_nope", "arguments": {}}}
                 )["result"]["isError"] is True)
-check("server version is 1.3.1", m.VERSION == "1.3.1")
+check("server version is 1.3.3", m.VERSION == "1.3.3")
 
 # ------------------------------------------------------- scroll_to_end
 # Scripted metrics: (scrollHeight, articles, body_chars, scrollY, vh).
@@ -530,6 +539,167 @@ r = m.tool_browser_read_replies({"max_replies": 50, "expand_rounds": 0})
 check("read_replies: provenance stamped + expand note",
       r.get("ok") and r.get("provenance") == "live-dom"
       and "show more replies" in r.get("provenance_note", ""))
+
+# ------------------------------------------------- D43 (B4): per-process
+# exclusive tab + window default + exit diff-close. Fake Chrome: a
+# mutable page list; fake pids via os.getpid monkeypatch.
+check("window: 1920x1053 already large -> no enlarge",
+      m._window_needs_enlarge(1920, 1053) is False)
+check("window: 1600x900 threshold -> no enlarge",
+      m._window_needs_enlarge(1600, 900) is False)
+check("window: 900x600 small -> enlarge",
+      m._window_needs_enlarge(900, 600) is True)
+check("window: 1599x900 narrow -> enlarge",
+      m._window_needs_enlarge(1599, 900) is True)
+check("window: 1920x800 short -> enlarge",
+      m._window_needs_enlarge(1920, 800) is True)
+
+MY_PID = str(os.getpid())  # real pid (alive) — the pure function checks
+# liveness of the owner, so a fake "my" pid would look like an orphan.
+DEAD_PID = "999999"
+LIVE_OTHER_PID = str(os.getppid())
+check("cleanup candidates: own tab always included",
+      m._cleanup_candidates({"own", "b"}, {"b"}, "own", {}, {}, MY_PID,
+                            False) == {"own"})
+check("cleanup candidates: pre-existing tab never included",
+      m._cleanup_candidates({"own", "dre"}, {"dre"}, "own", {}, {}, MY_PID,
+                            False) == {"own"})
+check("cleanup candidates: my clicked tab included",
+      m._cleanup_candidates({"own", "t"}, set(), "own", {"t": MY_PID}, {},
+                            MY_PID, True) == {"own", "t"})
+check("cleanup candidates: my unclicked non-blank tab excluded",
+      m._cleanup_candidates({"own", "t"}, set(), "own", {"t": MY_PID}, {},
+                            MY_PID, False) == {"own"})
+check("cleanup candidates: my unclicked blank tab included",
+      m._cleanup_candidates({"own", "t"}, set(), "own", {"t": MY_PID}, {},
+                            MY_PID, False, {"t"}) == {"own", "t"})
+check("cleanup candidates: dead-owner orphan included",
+      m._cleanup_candidates({"own", "t"}, set(), "own", {"t": DEAD_PID}, {},
+                            MY_PID, False) == {"own", "t"})
+check("cleanup candidates: live other process tab excluded",
+      m._cleanup_candidates({"own", "t"}, set(), "own", {},
+                            {LIVE_OTHER_PID: "t"}, MY_PID, True) == {"own"})
+check("cleanup candidates: unattributed new tab excluded",
+      m._cleanup_candidates({"own", "t"}, set(), "own", {}, {}, MY_PID,
+                            True) == {"own"})
+
+# --- live simulation with stubbed CDP/state (temp dir, fake pids).
+_tmp = tempfile.mkdtemp()
+m.BASE = m.Path(_tmp)
+m.STATE_FILE = m.Path(_tmp) / "ambient-browser-tab.json"
+m.HYGIENE_FILE = m.Path(_tmp) / "ambient-browser-hygiene.json"
+m.KEEP_FILE = m.Path(_tmp) / "keep-tabs.txt"
+m._log = lambda msg: None
+_FAKE_PAGES = [
+    {"id": "dre1", "url": "https://www.facebook.com/",
+     "title": "Facebook", "type": "page",
+     "webSocketDebuggerUrl": "ws://127.0.0.1:9222/dre1"},
+    {"id": "dre2", "url": "https://x.com/home",
+     "title": "Home / X", "type": "page",
+     "webSocketDebuggerUrl": "ws://127.0.0.1:9222/dre2"},
+]
+_created_n = [0]
+_CLOSED = []
+
+
+def _fake_list_pages():
+    return [dict(t) for t in _FAKE_PAGES]
+
+
+def _fake_new_tab(url="about:blank"):
+    _created_n[0] += 1
+    tid = f"agent-tab-{_created_n[0]}"
+    tab = {"id": tid, "url": url, "title": "", "type": "page",
+           "webSocketDebuggerUrl": f"ws://127.0.0.1:9222/{tid}"}
+    _FAKE_PAGES.append(tab)
+    return tab
+
+
+def _fake_close_target(tid):
+    _CLOSED.append(tid)
+    for i, t in enumerate(_FAKE_PAGES):
+        if t["id"] == tid:
+            del _FAKE_PAGES[i]
+            return True
+    return False
+
+
+m._list_pages = _fake_list_pages
+m._new_tab = _fake_new_tab
+m._close_target = _fake_close_target
+m._managed_tab = REAL_MANAGED_TAB
+m._tidy_tabs = REAL_TIDY_TABS
+m._snapshot_tabs = REAL_SNAPSHOT_TABS
+m._restore_on_exit = REAL_RESTORE_ON_EXIT
+_real_getpid = os.getpid
+
+
+def _set_fake_pid(pid):
+    os.getpid = lambda: pid
+
+
+def _reset_proc():
+    m._PROC.clear()
+    m._PROC.update({
+        "snapshot_taken": False, "restore_url": None, "restore_title": None,
+        "navigated": False, "created_here": [], "own_tab": None,
+        "tabs_before": [], "clicked": False, "window_checked": False,
+    })
+
+
+# Two "sessions" (fake pids) get DIFFERENT tabs; same pid reuses its tab.
+_set_fake_pid(11111)
+_reset_proc()
+t1 = m._managed_tab()
+_set_fake_pid(22222)
+_reset_proc()
+t2 = m._managed_tab()
+check("per-process tab: two pids get different tabs",
+      t1["id"] != t2["id"])
+_set_fake_pid(11111)
+_reset_proc()
+m._PROC["own_tab"] = t1["id"]
+check("per-process tab: same pid reuses its tab",
+      m._managed_tab()["id"] == t1["id"])
+state = json.loads(m.STATE_FILE.read_text())
+check("per-process tab: state records tabs by pid",
+      state.get("tabs", {}).get("11111") == t1["id"]
+      and state.get("tabs", {}).get("22222") == t2["id"])
+check("per-process tab: legacy shared managed never set",
+      state.get("managed") is None)
+
+# Dead-owner reap: pid 11111 is fake (dead) — tidy as pid 22222 closes t1.
+_set_fake_pid(22222)
+_reset_proc()
+m._PROC["own_tab"] = t2["id"]
+m._PROC["snapshot_taken"] = True
+m._PROC["tabs_before"] = ["dre1", "dre2", t2["id"]]
+n_closed = m._tidy_tabs()
+check("tidy reaps dead-owner tab, spares own + Dre tabs",
+      n_closed == 1 and _CLOSED == [t1["id"]]
+      and any(t["id"] == t2["id"] for t in _FAKE_PAGES)
+      and any(t["id"] == "dre1" for t in _FAKE_PAGES))
+
+# Exit diff-close: pid 22222 clicked, a new tab appears mid-use, then
+# exit closes the own tab + the clicked-opened tab, Dre tabs survive.
+_set_fake_pid(22222)
+_reset_proc()
+m._snapshot_tabs()  # baseline = dre1, dre2 (t2 already closed? no: t2 live)
+m._PROC["own_tab"] = t2["id"]
+m._PROC["clicked"] = True
+_FAKE_PAGES.append({"id": "leaked", "url": "https://example.com/",
+                    "title": "Example", "type": "page",
+                    "webSocketDebuggerUrl": "ws://127.0.0.1:9222/leaked"})
+m._tidy_tabs()  # claims "leaked" for pid 22222
+out = m._restore_on_exit()
+check("exit diff-close closes own + clicked-opened tabs",
+      set(out.get("closed", [])) == {t2["url"] or t2["id"], "https://example.com/"}
+      or (t2["id"] in _CLOSED and "leaked" in _CLOSED))
+check("exit diff-close leaves Dre tabs alone",
+      {t["id"] for t in _FAKE_PAGES} == {"dre1", "dre2"})
+check("exit diff-close clears own pid record",
+      "22222" not in json.loads(m.STATE_FILE.read_text()).get("tabs", {}))
+os.getpid = _real_getpid
 
 time.sleep = _real_sleep
 print(f"\n{len(CHECKS)} checks passed")
