@@ -1258,7 +1258,8 @@ def _restore_on_exit() -> dict:
             out["remaining"] = [t.get("url", t.get("id")) for t in after]
             out["remaining_count"] = len(after)
             leftover = [u for u in out["remaining"]
-                        if not any(p in u for p in pats)]
+                        if not any(p in u for p in pats)
+                        and u not in ("about:blank", "chrome://newtab/")]
             if leftover:
                 _log(f"exit leftover tabs remain ({len(leftover)}): "
                      f"{leftover[:5]}")
