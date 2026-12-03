@@ -194,6 +194,36 @@ BLOCKED_NAV_PATTERNS = (
 )
 VERSION = "1.3.3"
 
+# D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
+# mechanisms, no per-site hardcoding:
+#   F1  browser_type / browser_human_type with submit=true now refuse
+#       an IDENTICAL submit to the same page within 600 s (idempotency
+#       ledger: url + sha256 of normalised text) — the Threads duplicate
+#       comment (two "submitted": true for one text) came from the agent
+#       re-submitting because its comment did not render yet. A refused
+#       duplicate tells the agent to VERIFY first (browser_read / the
+#       profile's own Replies tab) and, only if it truly did not land,
+#       retry with confirm_not_posted=true.
+#   F4  browser_type verifies FOCUS before typing: when no selector is
+#       given and more than one visible text field exists, it refuses
+#       to guess and lists the candidates (the FB near-miss typed test
+#       text into the comment box instead of the composer); with a
+#       selector it checks document.activeElement is the intended field
+#       (token match) before Input.insertText, and reports focus_ok.
+#       browser_human_type accepts field_hint and refuses on mismatch.
+#   F2  browser_read_replies now scrolls in steps with wait-for-render
+#       inside every round, keeps expanding while new replies appear
+#       (stall detection: 2 dead rounds), and reports exhausted /
+#       expand_clicks / scroll_steps honestly; the Threads link-seeded
+#       fallback no longer requires exactly one post URL per root, so
+#       nested replies are harvested (per-link smallest root).
+#   M6  browser_click / browser_locate traverse shadow roots +
+#       same-origin iframes, prefer VISIBLE + exact-text matches, prefer
+#       matches inside an open dialog/modal, and return screen x/y so
+#       the agent can follow with a human click at exact coordinates —
+#       the LinkedIn "Send without a note" portal button was
+#       unreachable by first-match DOM order before this.
+
 
 def _env_int(name: str, default: int) -> int:
     try:
@@ -671,6 +701,92 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
         elif owner is not None and not _pid_alive(owner):
             out.add(tid)
     return out
+
+
+# ------------------------------------------- submit idempotency (D43, F1)
+# Guard against double-submit of the SAME text to the SAME page: the
+# agent typed a Threads comment, saw no render yet, and typed +
+# submitted the identical text again — both submits returned
+# "submitted": true, so the comment posted twice and could not be
+# deleted from the DOM. The guard is keyed by (page origin+path,
+# sha256 of the whitespace-normalised text) with a 600 s window, and
+# applies to submit=true on browser_type AND browser_human_type alike
+# (one ledger, both tools — a CDP submit and a physical submit of the
+# same text are the same action). It blocks ONLY identical resubmits:
+# a different text, a different page, or an expired window passes.
+# Escape hatch (deliberate, auditable): confirm_not_posted=true —
+# the agent attests it VERIFIED the first submit did not land
+# (browser_read / the profile's own Replies tab) and accepts
+# responsibility for the retry. The ledger is a bounded JSON file
+# (last 100 submits, pruned on write) under the same lock as the tab
+# state; a corrupt/unreadable ledger fails OPEN (no submit is ever
+# blocked by a broken ledger file).
+SUBMIT_LEDGER_FILE = BASE / "browser-submit-ledger.json"
+SUBMIT_DEDUP_WINDOW_S = 600
+SUBMIT_LEDGER_MAX = 100
+
+
+def _submit_key(url: str, text: str) -> str:
+    try:
+        p = urllib.parse.urlparse(url or "")
+        page = f"{p.scheme}://{p.netloc}{p.path}"
+    except Exception:
+        page = url or ""
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+    return f"{page}|{digest}"
+
+
+def _submit_ledger_load() -> list:
+    try:
+        if SUBMIT_LEDGER_FILE.exists():
+            data = json.loads(SUBMIT_LEDGER_FILE.read_text())
+            if isinstance(data, list):
+                return [e for e in data
+                        if isinstance(e, dict) and "key" in e and "ts" in e]
+    except Exception:
+        pass
+    return []
+
+
+def _submit_ledger_save(entries: list) -> None:
+    try:
+        BASE.mkdir(parents=True, exist_ok=True)
+        SUBMIT_LEDGER_FILE.write_text(
+            json.dumps(entries[-SUBMIT_LEDGER_MAX:]))
+    except Exception:
+        pass
+
+
+def _check_duplicate_submit(url: str, text: str) -> str | None:
+    """Error message when this exact submit already landed recently, else None."""
+    key = _submit_key(url, text)
+    now = time.time()
+    with _state_lock():
+        entries = [e for e in _submit_ledger_load()
+                   if now - float(e.get("ts", 0)) < SUBMIT_DEDUP_WINDOW_S]
+        _submit_ledger_save(entries)  # prune expired rows opportunistically
+        for e in entries:
+            if e.get("key") == key:
+                age = int(now - float(e.get("ts", 0)))
+                return (
+                    f"duplicate submit refused: this exact text was already "
+                    f"submitted on this page {age}s ago (idempotency guard, "
+                    f"D43 F1). Do NOT re-submit blindly — the first submit "
+                    f"may simply not have rendered yet. Verify first with "
+                    f"browser_read (or the profile's own Replies/sent list): "
+                    f"if the post/comment IS there, the work is done; only "
+                    f"if you verified it did NOT land, retry with "
+                    f"confirm_not_posted=true.")
+    return None
+
+
+def _record_submit(url: str, text: str) -> None:
+    key = _submit_key(url, text)
+    with _state_lock():
+        entries = _submit_ledger_load()
+        entries.append({"key": key, "ts": time.time()})
+        _submit_ledger_save(entries)
 
 
 def _managed_tab() -> dict:
@@ -1185,19 +1301,28 @@ _EXPAND_REPLIES_JS = """(() => {
     'lihat balasan lainnya', 'muat lebih banyak'];
   const btns = [...document.querySelectorAll('button, a, [role="button"]')];
   let clicked = 0;
+  let remaining = 0;
   for (const b of btns) {
-    if (clicked >= 5) break;
     const t = ((b.innerText || '') + ' ' +
                (b.getAttribute('aria-label') || '')).trim().toLowerCase();
     if (!t) continue;
-    if (labels.some(l => t.includes(l))) {
-      if (b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
-      b.click();
-      clicked++;
-    }
+    if (!labels.some(l => t.includes(l))) continue;
+    // D43 (F2): a hidden/disabled expand control is not a remaining
+    // one — count only visible, enabled buttons, so the caller can
+    // tell "no more to expand" from "buttons exist but are inert".
+    const r = b.getBoundingClientRect();
+    const vis = r.width > 0 && r.height > 0 &&
+      getComputedStyle(b).visibility !== 'hidden' &&
+      getComputedStyle(b).display !== 'none';
+    if (!vis || b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+    remaining++;
+    if (clicked >= 5) continue;
+    b.click();
+    clicked++;
+    remaining--;
   }
   window.scrollTo(0, document.documentElement.scrollHeight);
-  return clicked;
+  return {clicked: clicked, remaining: remaining};
 })()"""
 
 # JS for browser_read_replies: structured per-article extraction.
@@ -1328,16 +1453,24 @@ _REPLIES_JS = """(() => {
     items.splice(0, items.length, ...bySig.values());
   }
   if (!items.length) {
+    // D43 (F2): the old fallback required the ancestor to hold
+    // EXACTLY ONE distinct post URL — on Threads, a reply's ancestors
+    // usually hold several (parent + child + quoted post), so nested
+    // replies never matched and 17/37 replies on one live thread never
+    // rendered (coordinator tc-th: 15 items vs 20 in the page text).
+    // Per-link seeding instead: every post link gets the SMALLEST
+    // ancestor holding substantial text (>80 chars, <=8 levels up);
+    // push() dedupes by the link's own URL, so a parent root whose
+    // text also contains its children is kept once, under the parent's
+    // URL, and each child still gets its own item. Overlap in the
+    // parent's text is accepted — completeness first, the mining layer
+    // dedupes by URL + hash.
     const links = [...document.querySelectorAll(POST_SEL)];
-    const roots = new Set();
+    const roots = [];
     for (const l of links) {
       let el = l.parentElement;
       for (let d = 0; d < 8 && el && el !== document.body; d++) {
-        const urls = new Set([...el.querySelectorAll(POST_SEL)]
-          .map(x => normUrl(x.href)));
-        urls.delete('');
-        const txt = (el.innerText || '').trim().length;
-        if (urls.size === 1 && txt > 80) { roots.add(el); break; }
+        if ((el.innerText || '').trim().length > 80) { roots.push(el); break; }
         el = el.parentElement;
       }
     }
@@ -1460,13 +1593,44 @@ _FB_GROUP_JS = """(() => {
 # rect to SCREEN coordinates with the cdp_point.py formula
 # (window offset + half the horizontal chrome, full vertical chrome).
 # Read-only: locates, never clicks.
+# D43 (M6): deep query — a selector/text inside a shadow root or a
+# same-origin iframe (portal/modal buttons) is found the same way as a
+# flat-DOM element; the old document.querySelector could not see it.
 _LOCATE_JS = """(() => {
   const sel = %s;
   const needle = %s.toLowerCase();
-  let el = sel ? document.querySelector(sel) : null;
+  function queryDeep(root, selector) {
+    if (!root) return null;
+    let el = null;
+    try { el = root.querySelector(selector); } catch (e) {}
+    if (el) return el;
+    let all = [];
+    try { all = [...root.querySelectorAll('*')]; } catch (e) {}
+    for (const n of all) {
+      if (n.shadowRoot) { el = queryDeep(n.shadowRoot, selector); if (el) return el; }
+      if (n.tagName === 'IFRAME') {
+        try { if (n.contentDocument) { el = queryDeep(n.contentDocument, selector); if (el) return el; } } catch (e) {}
+      }
+    }
+    return null;
+  }
+  let el = sel ? queryDeep(document, sel) : null;
   if (!el && needle) {
-    const els = [...document.querySelectorAll(
-      'button, a, [role="button"], input, textarea, [contenteditable="true"]')];
+    const els = [];
+    (function walk(root) {
+      if (!root) return;
+      let found = [];
+      try { found = [...root.querySelectorAll('button, a, [role="button"], input, textarea, [contenteditable="true"]')]; } catch (e) {}
+      for (const n of found) els.push(n);
+      let all = [];
+      try { all = [...root.querySelectorAll('*')]; } catch (e) {}
+      for (const n of all) {
+        if (n.shadowRoot) walk(n.shadowRoot);
+        if (n.tagName === 'IFRAME') {
+          try { if (n.contentDocument) walk(n.contentDocument); } catch (e) {}
+        }
+      }
+    })(document);
     el = els.find(e => {
       const hay = ((e.innerText || e.textContent || '') + ' ' +
         (e.getAttribute('aria-label') || '') + ' ' +
@@ -1744,46 +1908,97 @@ def tool_browser_read_replies(args: dict) -> dict:
         order: list[str] = []
         last_new = 0
         last_clicked = 0
-        # still_growing: the loop ran out of expansion rounds while the
-        # last round was STILL finding new replies — more may remain
-        # below. (Set only in the for...else: a break means we stopped
-        # because the page was exhausted or the max was hit.)
-        still_growing = False
+        last_remaining = 0
+        expand_clicks = 0
+        scroll_steps = 0
+        rounds_run = 0
+        # D43 (F2): the old loop scrolled ONCE per round (one jump to
+        # the bottom) and stopped as soon as one round added nothing —
+        # lazy-loaded replies need several scroll-wait-render cycles
+        # before they appear, so 14/49 and 10/39 were reported as if
+        # complete. Now each round scrolls in viewport steps until the
+        # page height is stable AND no new reply appears, and the loop
+        # only stops after 2 consecutive DEAD rounds (no click, no new
+        # item) — a single quiet round is not exhaustion.
+        dead_rounds = 0
+        exhausted = False
         for rnd in range(expand_rounds + 1):
+            rounds_run = rnd + 1
             if rnd > 0:
                 try:
-                    last_clicked = int(
-                        _cdp_eval(ws_url, _EXPAND_REPLIES_JS, timeout=10.0)
-                        or 0)
+                    exp = _cdp_eval(ws_url, _EXPAND_REPLIES_JS, timeout=10.0) or {}
+                    # Back-compat: the old script returned a bare int.
+                    if isinstance(exp, dict):
+                        last_clicked = int(exp.get("clicked") or 0)
+                        last_remaining = int(exp.get("remaining") or 0)
+                    else:
+                        last_clicked = int(exp or 0)
+                        last_remaining = 0
                 except Exception:
                     last_clicked = 0
+                    last_remaining = 0
+                expand_clicks += last_clicked
                 time.sleep(2.0)
-            try:
-                data = _cdp_eval(ws_url, _REPLIES_JS, timeout=10.0) or {}
-            except Exception:
-                data = {}
-            new = 0
-            for it in data.get("items") or []:
-                key = it.get("url") or (it.get("text") or "")[:120]
-                if not key or key in seen:
-                    continue
-                seen[key] = {
-                    "author": (it.get("author") or "")[:80],
-                    "text": (it.get("text") or "")[:1000],
-                    "time": it.get("time") or "",
-                    "url": it.get("url") or "",
-                    "main": bool(it.get("main")),
-                    "promoted": bool(it.get("promoted")),
-                }
-                order.append(key)
-                new += 1
-            last_new = new
+            # Scroll in steps, waiting for lazy render after each step,
+            # until the page stops growing AND stops yielding new items.
+            new_this_round = 0
+            quiet_steps = 0
+            last_height = -1
+            for _step in range(8):
+                try:
+                    data = _cdp_eval(ws_url, _REPLIES_JS, timeout=10.0) or {}
+                except Exception:
+                    data = {}
+                new = 0
+                for it in data.get("items") or []:
+                    key = it.get("url") or (it.get("text") or "")[:120]
+                    if not key or key in seen:
+                        continue
+                    seen[key] = {
+                        "author": (it.get("author") or "")[:80],
+                        "text": (it.get("text") or "")[:1000],
+                        "time": it.get("time") or "",
+                        "url": it.get("url") or "",
+                        "main": bool(it.get("main")),
+                        "promoted": bool(it.get("promoted")),
+                    }
+                    order.append(key)
+                    new += 1
+                new_this_round += new
+                if len(order) >= max_replies:
+                    break
+                try:
+                    height = int(_cdp_eval(
+                        ws_url, "document.documentElement.scrollHeight",
+                        timeout=5.0) or 0)
+                except Exception:
+                    height = last_height
+                growing = height != last_height
+                last_height = height
+                if new == 0 and not growing:
+                    quiet_steps += 1
+                    if quiet_steps >= 2:
+                        break
+                else:
+                    quiet_steps = 0
+                _cdp_eval(ws_url,
+                          "window.scrollBy(0, window.innerHeight)",
+                          timeout=5.0)
+                scroll_steps += 1
+                time.sleep(1.0)
+            last_new = new_this_round
             if len(order) >= max_replies:
                 break
-            if rnd > 0 and last_clicked == 0 and new == 0:
-                break
+            if rnd > 0 and last_clicked == 0 and last_remaining == 0 \
+                    and new_this_round == 0:
+                dead_rounds += 1
+                if dead_rounds >= 2:
+                    exhausted = True
+                    break
+            else:
+                dead_rounds = 0
         else:
-            still_growing = expand_rounds > 0 and last_new > 0
+            exhausted = False
         total_found = len(order)
         replies = [seen[k] for k in order[:max_replies]]
         # Bound the payload: at most ~12k chars of reply text in one call.
@@ -1796,10 +2011,19 @@ def tool_browser_read_replies(args: dict) -> dict:
             kept.append(r)
             used += len(r["text"])
         truncated = len(kept) < total_found
+        # more_remaining is honest about WHY: the char budget cut items
+        # off, or the loop ran out of rounds while the last round was
+        # still finding replies. exhausted=True (2 dead rounds) is the
+        # only "page is done" signal — never infer completeness from
+        # returned == total_found alone.
+        still_growing = (not exhausted) and last_new > 0
         more_remaining = truncated or still_growing
         out = _ok(url=url, title=title, total_found=total_found,
                   returned=len(kept), replies=kept,
-                  truncated=truncated, more_remaining=bool(more_remaining))
+                  truncated=truncated, more_remaining=bool(more_remaining),
+                  exhausted=bool(exhausted), rounds_run=rounds_run,
+                  expand_clicks=expand_clicks, scroll_steps=scroll_steps,
+                  expand_buttons_remaining=last_remaining)
         # D41: stamp provenance. Note: read_replies DOES click the
         # page's own "show more replies" buttons (expand_rounds), so it
         # is not the scroll-only safe-collect path — the stamp says so
@@ -1959,6 +2183,149 @@ def tool_browser_screenshot(args: dict) -> dict:
         return _fail(f"browser_screenshot: {e}")
 
 
+# JS for browser_click / browser_locate (D43, M6): deep traversal.
+# Modal/portal buttons (LinkedIn's "Send without a note") do not live
+# in the flat document tree: a portal mounts under a top-layer div, a
+# web component hides its button in a shadow root, and first-match DOM
+# order then clicks a HIDDEN background copy while reporting success
+# (the LinkedIn failure: browser_click(text) "worked", Tab+Return
+# closed the modal unsent, human_click coordinates missed the
+# backdrop). _deep_collect / _click_best_match walk shadow roots +
+# same-origin iframes, keep only VISIBLE matches, rank exact text
+# above substring, and rank a match inside an open dialog above a
+# background match. All reads are fixed server-side strings; the model
+# never supplies code.
+
+
+def _deep_collect(ws_url: str) -> list:
+    """All clickable elements incl. shadow DOM + same-origin iframes.
+
+    Returns a list of per-element descriptors (the JS keeps no element
+    references across calls — CDP eval is stateless, so each tool call
+    re-collects and then acts on the best descriptor's index)."""
+    js = """(() => {
+      const els = [];
+      function walk(root) {
+        if (!root) return;
+        let found = [];
+        try { found = [...root.querySelectorAll('button, a, [role="button"]')]; } catch (e) {}
+        for (const el of found) els.push(el);
+        let all = [];
+        try { all = [...root.querySelectorAll('*')]; } catch (e) {}
+        for (const el of all) {
+          if (el.shadowRoot) walk(el.shadowRoot);
+          if (el.tagName === 'IFRAME') {
+            try { if (el.contentDocument) walk(el.contentDocument); } catch (e) {}
+          }
+        }
+      }
+      walk(document);
+      return els.map((el, i) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        const inDialog = !!(el.closest('[role="dialog"], [aria-modal="true"], dialog'));
+        const hay = ((el.innerText || el.textContent || '') + ' ' +
+          (el.getAttribute('aria-label') || '') + ' ' +
+          (el.getAttribute('title') || '')).trim();
+        return {i: i, tag: el.tagName, hay: hay.slice(0, 200),
+          label: (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 120),
+          disabled: !!(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+          visible: r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none',
+          in_dialog: inDialog,
+          x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2)};
+      });
+    })()"""
+    try:
+        return _cdp_eval(ws_url, js, timeout=10.0) or []
+    except Exception:
+        return []
+
+
+def _click_best_match(ws_url: str, text: str) -> dict | None:
+    """Click the best visible match for `text` (D43, M6).
+
+    Ranking (general, no site knowledge): visible-only; exact visible
+    text first, then starts-with, then substring; a match inside an
+    open dialog outranks a background match. Returns the clicked
+    descriptor + screen coordinates (same window-offset formula as
+    browser_point), or {"error": ...} / {"disabled": True} so the
+    caller reports honestly instead of claiming a click.
+    """
+    needle = (text or "").strip().lower()
+    if not needle:
+        return {"error": "empty text"}
+    cands = _deep_collect(ws_url)
+    if not cands:
+        return {"error": f"nothing on the page says '{text}'"}
+    scored = []
+    for c in cands:
+        hay = (c.get("hay") or "").lower()
+        if needle not in hay:
+            continue
+        label = (c.get("label") or "").strip().lower()
+        if label == needle:
+            rank = 3
+        elif label.startswith(needle):
+            rank = 2
+        else:
+            rank = 1
+        if c.get("in_dialog"):
+            rank += 2
+        scored.append((rank, c))
+    if not scored:
+        return {"error": f"nothing on the page says '{text}'"}
+    scored.sort(key=lambda rc: (-rc[0], not rc[1].get("visible", False)))
+    best = scored[0][1]
+    if best.get("disabled") and not any(
+            (not c.get("disabled")) and c.get("visible")
+            for _, c in scored):
+        return {"disabled": True, "label": best.get("label", "")}
+    if not best.get("visible"):
+        # Every match is hidden (e.g. a background copy while the real
+        # button is in a closed panel): do not click a hidden node and
+        # pretend it worked.
+        return {"error": f"'{text}' exists on the page but is not visible "
+                         "right now (hidden panel / closed modal?) — "
+                         "open it first, or locate it via browser_locate"}
+    # Click by index into the same deep collection (the page cannot
+    # have re-rendered between collect and click in any way this
+    # helper can observe; the index is resolved fresh in this eval).
+    idx = int(best.get("i", 0))
+    clicked = _cdp_eval(ws_url, """(() => {
+      const els = [];
+      function walk(root) {
+        if (!root) return;
+        let found = [];
+        try { found = [...root.querySelectorAll('button, a, [role="button"]')]; } catch (e) {}
+        for (const el of found) els.push(el);
+        let all = [];
+        try { all = [...root.querySelectorAll('*')]; } catch (e) {}
+        for (const el of all) {
+          if (el.shadowRoot) walk(el.shadowRoot);
+          if (el.tagName === 'IFRAME') {
+            try { if (el.contentDocument) walk(el.contentDocument); } catch (e) {}
+          }
+        }
+      }
+      walk(document);
+      const el = els[%d];
+      if (!el) return null;
+      el.scrollIntoView({block: 'nearest'});
+      el.click();
+      const r = el.getBoundingClientRect();
+      const ox = window.screenX + (window.outerWidth - window.innerWidth) / 2;
+      const oy = window.screenY + (window.outerHeight - window.innerHeight);
+      return {label: (el.innerText || el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 120),
+              vx: Math.round(r.x + r.width / 2), vy: Math.round(r.y + r.height / 2),
+              sx: Math.round(ox + r.x + r.width / 2), sy: Math.round(oy + r.y + r.height / 2),
+              in_dialog: !!(el.closest('[role="dialog"], [aria-modal="true"], dialog'))};
+    })()""" % idx, timeout=10.0)
+    if not clicked:
+        return {"error": f"browser_click: '{text}' vanished between locate and click (page re-rendered?)"}
+    clicked["candidates"] = len(scored)
+    return clicked
+
+
 def tool_browser_click(args: dict) -> dict:
     try:
         a = args or {}
@@ -1968,35 +2335,68 @@ def tool_browser_click(args: dict) -> dict:
         _tidy_tabs()
         tab = _managed_tab()
         ws_url = tab.get("webSocketDebuggerUrl")
-        clicked = _cdp_eval(ws_url, """(() => {
-          const needle = %s.toLowerCase();
-          const els = [...document.querySelectorAll('button, a, [role="button"]')];
-          // Icon buttons have no visible text — match aria-label / title too
-          // (e.g. Gemini's send button is an icon with aria-label "Kirim pesan").
-          const el = els.find(e => {
-            const hay = ((e.innerText || e.textContent || '') + ' ' + (e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('title') || '')).toLowerCase();
-            return hay.includes(needle);
-          });
-          if (!el) return null;
-          // A click on a disabled button is a silent no-op in browsers —
-          // report it honestly instead of claiming success.
-          if (el.disabled || el.getAttribute('aria-disabled') === 'true') return 'DISABLED';
-          el.click();
-          return ((el.innerText || el.textContent || '') || el.getAttribute('aria-label') || '').trim().slice(0, 120);
-        })()""" % json.dumps(text), timeout=10.0)
-        if not clicked:
-            return _fail(f"browser_click: nothing on the page says '{text}'")
-        if clicked == "DISABLED":
+        res = _click_best_match(ws_url, text)
+        if res.get("error"):
+            return _fail(f"browser_click: {res['error']}")
+        if res.get("disabled"):
             return _fail(f"browser_click: '{text}' is disabled on this page right now (e.g. a send button with an empty prompt box) — fill the field first, or use another way to submit")
         time.sleep(1.5)
         _PROC["clicked"] = True  # a click can open a new tab (target=_blank)
         url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
-        return _ok(clicked=clicked, url=url)
+        out = _ok(clicked=res.get("label", ""), url=url,
+                  x=res.get("sx"), y=res.get("sy"),
+                  viewport_x=res.get("vx"), viewport_y=res.get("vy"),
+                  in_dialog=bool(res.get("in_dialog")),
+                  candidates=res.get("candidates", 1))
+        # D43 (M6): verify the click took effect when it targeted a
+        # modal: if the dialog is STILL open with the same button
+        # present, the CDP click did not land (React portal /
+        # backdrop). Report it instead of claiming success — the agent
+        # can then use the returned x/y with browser_human_click.
+        if res.get("in_dialog"):
+            try:
+                still = _cdp_eval(ws_url, """(() => {
+                  const dlg = document.querySelector('[role="dialog"], [aria-modal="true"], dialog');
+                  if (!dlg) return false;
+                  const cs = getComputedStyle(dlg);
+                  if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                  const r = dlg.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0;
+                })()""", timeout=5.0)
+                out["dialog_still_open"] = bool(still)
+                if still:
+                    out["hint"] = ("The dialog is STILL open after the click — "
+                                   "the click may not have taken effect. Verify "
+                                   "with browser_read; if nothing changed, retry "
+                                   "with browser_human_click at the returned x/y.")
+            except Exception:
+                pass
+        return out
     except Exception as e:
         return _fail(f"browser_click: {e}")
 
 
 def tool_browser_type(args: dict) -> dict:
+    """Type into a text field — with focus verification (D43, F4).
+
+    Two guards, both general (no site knowledge):
+    1. AMBIGUOUS FIELD: with no selector, the old code typed into the
+       FIRST visible text field. On a Facebook post page that is the
+       COMMENT box under someone else's post, not the composer — test
+       text landed in the wrong field twice (near-miss, B4 turn 8).
+       Now: when >1 visible text field exists and no selector is
+       given, refuse and LIST the candidates (tag + placeholder /
+       aria-label) so the caller picks one with a selector.
+    2. FOCUS CHECK: after focusing the intended field, the server
+       stamps it with a one-time token and re-reads
+       document.activeElement — typing proceeds ONLY when the focused
+       element IS the intended field. A mismatch fails without typing
+       anything (never type blind into whatever happens to have focus).
+    3. DEDUP (D43, F1): submit=true of identical text to the same page
+       within 600 s is refused (see _check_duplicate_submit) unless
+       confirm_not_posted=true attests the first submit was verified
+       as not landed.
+    """
     try:
         a = args or {}
         text = (a.get("text") or "").strip()
@@ -2004,32 +2404,95 @@ def tool_browser_type(args: dict) -> dict:
             return _fail("browser_type needs text to type, e.g. a Gemini prompt or a search query")
         selector = (a.get("selector") or "").strip()
         submit = bool(a.get("submit"))
+        confirm_not_posted = bool(a.get("confirm_not_posted"))
         _tidy_tabs()
         tab = _managed_tab()
         ws_url = tab.get("webSocketDebuggerUrl")
         # Find the field: explicit selector, else the first visible text
         # field (textarea / text+search input / contenteditable — Gemini's
         # prompt box is a contenteditable div, Google's is a textarea).
+        # With no selector, ALL visible candidates are returned so an
+        # ambiguous page fails loudly instead of typing into the wrong one.
+        token = secrets.token_hex(4)
         found = _cdp_eval(ws_url, """(() => {
           const sel = %s;
-          let el = sel ? document.querySelector(sel) : null;
-          if (!el) {
-            const cands = [...document.querySelectorAll('textarea, input[type="text"], input[type="search"], input:not([type]), [contenteditable="true"]')];
-            el = cands.find(e => {
-              const r = e.getBoundingClientRect();
-              const vis = r.width > 20 && r.height > 10 && getComputedStyle(e).visibility !== 'hidden';
-              return vis && !e.disabled && !e.readOnly;
-            }) || null;
+          const token = %s;
+          function desc(el) {
+            return {tag: el.tagName,
+              type: el.getAttribute('type') || '',
+              placeholder: el.getAttribute('placeholder') || el.getAttribute('aria-label') || ''};
           }
-          if (!el) return null;
+          function vis(el) {
+            const r = el.getBoundingClientRect();
+            return r.width > 20 && r.height > 10 &&
+              getComputedStyle(el).visibility !== 'hidden' &&
+              !el.disabled && !el.readOnly;
+          }
+          const cands = [...document.querySelectorAll('textarea, input[type="text"], input[type="search"], input:not([type]), [contenteditable="true"]')].filter(vis);
+          let el = sel ? document.querySelector(sel) : null;
+          if (sel && el && !vis(el)) return {error: 'selector matches a hidden/disabled/read-only field'};
+          if (sel && !el) return null;
+          if (!sel && cands.length === 0) return null;
+          if (!sel && cands.length > 1) {
+            return {ambiguous: true,
+              candidates: cands.slice(0, 6).map(desc)};
+          }
+          el = el || cands[0];
           el.focus();
           el.scrollIntoView({block: 'center'});
-          return {tag: el.tagName, type: el.getAttribute('type') || '', placeholder: el.getAttribute('placeholder') || el.getAttribute('aria-label') || ''};
-        })()""" % json.dumps(selector), timeout=10.0)
+          el.dataset.mayoFocus = token;
+          const ae = document.activeElement;
+          return {field: desc(el),
+            focus_ok: !!(ae && ae.dataset && ae.dataset.mayoFocus === token),
+            active: ae ? desc(ae) : null,
+            candidates: cands.length};
+        })()""" % (json.dumps(selector), json.dumps(token)), timeout=10.0)
         if not found:
             return _fail("browser_type: no text field found on this page (pass selector to target one)")
+        if isinstance(found, dict) and found.get("error"):
+            return _fail(f"browser_type: {found['error']}")
+        if isinstance(found, dict) and found.get("ambiguous"):
+            cands = found.get("candidates") or []
+            listing = "; ".join(
+                f"{c.get('tag')} [{c.get('placeholder') or c.get('type') or '?'}]"
+                for c in cands)
+            return _fail(
+                "browser_type: ambiguous — this page has "
+                f"{len(cands)}+ visible text fields and no selector was given, "
+                "so typing would guess the wrong one (a comment box instead "
+                f"of the composer, e.g.). Candidates: {listing}. Pass "
+                "selector= for the field you mean (e.g. the composer / "
+                "search box placeholder above).")
+        if not found.get("focus_ok"):
+            return _fail(
+                "browser_type: FOCUS MISMATCH — the field that has focus "
+                f"({found.get('active')}) is not the intended field "
+                f"({found.get('field')}). Refusing to type blind; click the "
+                "field first (browser_click / browser_human_click) or pass "
+                "a selector, then retry.")
+        if submit and not confirm_not_posted:
+            # The dedup key uses the PRE-submit page URL; the record
+            # must use that same URL (the post-submit URL may have
+            # navigated away, which would make the key unmatchable).
+            submit_url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
+            dup = _check_duplicate_submit(submit_url, text)
+            if dup:
+                return _fail(f"browser_type: {dup}")
+        else:
+            submit_url = ""
         # Real input pipeline (Input.insertText) so React-controlled fields
         # (Gemini, Google) pick the text up — setting .value via JS does not.
+        # Re-verify focus immediately before typing: nothing else ran
+        # between the check above and this call except the dedup read.
+        focus_now = _cdp_eval(ws_url,
+                              "(() => { const ae = document.activeElement; "
+                              "return ae && ae.dataset ? (ae.dataset.mayoFocus || '') : ''; })()",
+                              timeout=5.0)
+        if focus_now != token:
+            return _fail(
+                "browser_type: focus moved away from the intended field "
+                "after verification — refusing to type blind. Click the "
+                "field first, then retry.")
         _cdp_call(ws_url, "Input.insertText", {"text": text}, timeout=10.0)
         time.sleep(1.0)
         if submit:
@@ -2041,7 +2504,10 @@ def tool_browser_type(args: dict) -> dict:
             time.sleep(3.0)
         url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
         title = _cdp_eval(ws_url, "document.title", timeout=5.0) or ""
-        return _ok(typed=text[:120], field=found, submitted=submit, url=url, title=title)
+        if submit:
+            _record_submit(submit_url or url, text)
+        return _ok(typed=text[:120], field=found.get("field"), focus_ok=True,
+                   submitted=submit, url=url, title=title)
     except Exception as e:
         return _fail(f"browser_type: {e}")
 
@@ -2210,8 +2676,26 @@ def _resolve_point(args: dict) -> dict:
     (the cdp_point.py formula, in-process so no extra dependency)."""
     selector = (args or {}).get("selector", "") or ""
     ws_url = _managed_tab().get("webSocketDebuggerUrl")
+    # D43 (M6): deep query — a selector inside a shadow root or a
+    # same-origin iframe (portal/modal buttons) resolves the same way
+    # as a flat-DOM selector.
     js = """(() => {
-      const el = document.querySelector(%s);
+      function queryDeep(root, selector) {
+        if (!root) return null;
+        let el = null;
+        try { el = root.querySelector(selector); } catch (e) {}
+        if (el) return el;
+        let all = [];
+        try { all = [...root.querySelectorAll('*')]; } catch (e) {}
+        for (const n of all) {
+          if (n.shadowRoot) { el = queryDeep(n.shadowRoot, selector); if (el) return el; }
+          if (n.tagName === 'IFRAME') {
+            try { if (n.contentDocument) { el = queryDeep(n.contentDocument, selector); if (el) return el; } } catch (e) {}
+          }
+        }
+        return null;
+      }
+      const el = queryDeep(document, %s);
       if (!el) return null;
       const r = el.getClientRects()[0] || el.getBoundingClientRect();
       if (!r || r.width === 0) return null;
@@ -2346,7 +2830,46 @@ def tool_browser_human_type(args: dict) -> dict:
         blocked = _blocked_nav_reason(url)
         if blocked:
             return _fail(blocked)
-        if bool(a.get("submit")):
+        submit = bool(a.get("submit"))
+        # D43 (F4): physical typing goes to whatever has OS focus —
+        # verify it first. field_hint (substring of the placeholder /
+        # aria-label / tag of the intended field) is checked against
+        # document.activeElement; a mismatch refuses without typing.
+        # Without a hint the focused field is REPORTED so the agent can
+        # verify it instead of typing blind.
+        field_hint = (a.get("field_hint") or "").strip().lower()
+        focused = None
+        try:
+            tab = _managed_tab()
+            focused = _cdp_eval(
+                tab.get("webSocketDebuggerUrl"),
+                "(() => { const ae = document.activeElement; if (!ae) return null; "
+                "return {tag: ae.tagName, placeholder: ae.getAttribute('placeholder') || "
+                "ae.getAttribute('aria-label') || ''}; })()",
+                timeout=5.0)
+        except Exception:
+            focused = None
+        if field_hint and focused is not None:
+            hay = ((focused.get("tag") or "") + " " +
+                   (focused.get("placeholder") or "")).lower()
+            if field_hint not in hay:
+                _human_note("browser_human_type", a, False)
+                _human_ledger("browser_human_type", a, url, False)
+                return _fail(
+                    "browser_human_type: FOCUS MISMATCH — the field that has "
+                    f"focus ({focused}) does not match field_hint "
+                    f"'{field_hint}'. Refusing to type blind; click the "
+                    "field first (browser_human_click), then retry.")
+        # D43 (F1): same identical-submit guard as browser_type (one
+        # ledger — a CDP submit and a physical submit of the same text
+        # are the same action).
+        if submit and not bool(a.get("confirm_not_posted")):
+            dup = _check_duplicate_submit(url, text)
+            if dup:
+                _human_note("browser_human_type", a, False)
+                _human_ledger("browser_human_type", a, url, False)
+                return _fail(f"browser_human_type: {dup}")
+        if submit:
             text = text + "\n"
         res = _run_human(["type", text], dry_run)
         _human_note("browser_human_type", a, res["ok"])
@@ -2355,8 +2878,10 @@ def tool_browser_human_type(args: dict) -> dict:
         if not res["ok"]:
             return _fail(res["error"])
         time.sleep(1.0)
-        return _ok(typed=text[:120], submitted=bool(a.get("submit")),
-                   url=_managed_url())
+        if submit and res["ok"]:
+            _record_submit(url, text.rstrip("\n"))
+        return _ok(typed=text[:120], submitted=submit,
+                   focused_field=focused, url=_managed_url())
     except Exception as e:
         _human_note("browser_human_type", a, False)
         return _fail(f"browser_human_type: {e}")
@@ -2654,7 +3179,7 @@ TOOLS = [
             "expand_rounds": {"type": "integer", "description": "How many expand-and-scroll rounds to load more replies (default 3)"},
         },
         "required": [],
-    }, "Read ALL replies on a post detail page as structured items (author, text, time, url, main=true for the original post, promoted=true for injected ads) — use after browser_click_post when you need the replies, not just the post. Expands 'show more replies' buttons and scrolls to load lazy replies, dedupes them, and reports total_found / returned / truncated / more_remaining honestly. Works on X, Threads (no <article> elements there — structural fallback), Facebook, Reddit. Arguments: max_replies (default 50), expand_rounds (default 3)."),
+    }, "Read ALL replies on a post detail page as structured items (author, text, time, url, main=true for the original post, promoted=true for injected ads) — use after browser_click_post when you need the replies, not just the post. Expands 'show more replies' buttons and scrolls in steps (waiting for lazy render) until 2 consecutive rounds add nothing, dedupes them, and reports total_found / returned / truncated / more_remaining honestly — exhausted=true means the page is done; more_remaining=true means call again with a higher max_replies / more expand_rounds instead of treating the partial list as complete. Works on X, Threads (no <article> elements there — structural fallback, nested replies included), Facebook, Reddit. Arguments: max_replies (default 50), expand_rounds (default 3)."),
     ("browser_read", tool_browser_read, {
         "type": "object",
         "properties": {
@@ -2687,7 +3212,7 @@ TOOLS = [
             "selector": {"type": "string", "description": "CSS selector, e.g. 'textarea[name=\"q\"]' (wins when present)"},
         },
         "required": [],
-    }, "Find an element's SCREEN coordinates (x, y) on the current page — the bridge to physical human-input clicks. Give text (visible words or aria-label) or selector. Read-only: locates, never clicks. Use the returned x/y with human_input.py move --click when a site resists CDP clicks, or after a vision pass. If in_viewport is false, scroll the element into view first and locate again — do not click blind."),
+    }, "Find an element's SCREEN coordinates (x, y) on the current page — the bridge to physical human-input clicks. Give text (visible words or aria-label) or selector. Read-only: locates, never clicks. Searches shadow roots and same-origin iframes too, so buttons inside a modal/portal are found. Use the returned x/y with human_input.py move --click when a site resists CDP clicks, or after a vision pass. If in_viewport is false, scroll the element into view first and locate again — do not click blind."),
     ("browser_screenshot", tool_browser_screenshot, {
         "type": "object",
         "properties": {
@@ -2701,16 +3226,17 @@ TOOLS = [
             "text": {"type": "string", "description": "Visible text of the button or link to click"},
         },
         "required": ["text"],
-    }, "Click a button or link on the current page by its visible text — e.g. 'Show more', 'Show more replies', 'Following'. Icon buttons with no visible text are matched by their aria-label or title instead (e.g. Gemini's send button, aria-label 'Kirim pesan'). Use this for buttons and menus; do NOT use browser_exec JS or computer_use to click. Arguments: text (the visible words — or the button's aria-label — on what to click, required). Returns what was clicked and the new URL."),
+    }, "Click a button or link on the current page by its visible text — e.g. 'Show more', 'Show more replies', 'Following'. Icon buttons with no visible text are matched by their aria-label or title instead (e.g. Gemini's send button, aria-label 'Kirim pesan'). Buttons inside a modal/portal or shadow DOM are found too (visible + exact-text matches win; a match inside an open dialog outranks a background copy). Use this for buttons and menus; do NOT use browser_exec JS or computer_use to click. Arguments: text (the visible words — or the button's aria-label — on what to click, required). Returns what was clicked, the new URL, and screen x/y (use them with browser_human_click if the CDP click did not take effect — e.g. dialog_still_open=true)."),
     ("browser_type", tool_browser_type, {
         "type": "object",
         "properties": {
             "text": {"type": "string", "description": "Text to type, e.g. a Gemini prompt or a Google search query"},
             "selector": {"type": "string", "description": "Optional CSS selector for the field, e.g. 'textarea[name=\"q\"]'"},
             "submit": {"type": "boolean", "description": "Press Enter after typing (default false)"},
+            "confirm_not_posted": {"type": "boolean", "description": "ONLY after verifying the first identical submit did NOT land: retry an otherwise-refused duplicate submit (default false)"},
         },
         "required": ["text"],
-    }, "Type text into a text field on the current page — a search box, a chat prompt (Gemini), a comment box. Use after browser_open. If selector is omitted, types into the first visible text field. Set submit=true to press Enter afterwards (sends a Gemini prompt / submits a Google search). After submit=true on a chat prompt, the answer takes several seconds — call browser_read again after a short wait; do NOT conclude it failed from the first read. Do NOT use browser_exec or computer_use to type. Arguments: text (required), selector (optional), submit (optional, default false). Returns what was typed and the page URL/title."),
+    }, "Type text into a text field on the current page — a search box, a chat prompt (Gemini), a comment box. Use after browser_open. If selector is omitted and the page has MORE THAN ONE visible text field, the call is REFUSED with the candidate list — pass selector for the field you mean (never let it guess a comment box for the composer). Typing proceeds only when the focused element IS the intended field (focus_ok in the result). An identical submit=true to the same page within 600 s is refused (duplicate-submit guard) — verify first whether the first submit landed, and only then retry with confirm_not_posted=true. After submit=true on a chat prompt, the answer takes several seconds — call browser_read again after a short wait; do NOT conclude it failed from the first read. Do NOT use browser_exec or computer_use to type. Arguments: text (required), selector (optional), submit (optional, default false), confirm_not_posted (optional). Returns what was typed, the field, focus_ok, and the page URL/title."),
     ("browser_back", tool_browser_back, {
         "type": "object",
         "properties": {},
@@ -2722,7 +3248,7 @@ TOOLS = [
             "selector": {"type": "string", "description": "CSS selector of the element, e.g. 'button[aria-label=\"Notifications\"]'"},
         },
         "required": ["selector"],
-    }, "Get the SCREEN coordinates (X Y) of a page element for a physical click. CDP read + window-offset correction — NEVER use raw getBoundingClientRect numbers, they miss by ~560px left + ~185px up in Dre's floating Chrome window. Fails if the element is outside the visible viewport (scroll it into view first). Arguments: selector (required)."),
+    }, "Get the SCREEN coordinates (X Y) of a page element for a physical click. CDP read + window-offset correction — NEVER use raw getBoundingClientRect numbers, they miss by ~560px left + ~185px up in Dre's floating Chrome window. Searches shadow roots and same-origin iframes too, so a modal/portal button resolves. Fails if the element is outside the visible viewport (scroll it into view first). Arguments: selector (required)."),
     ("browser_human_click", tool_browser_human_click, {
         "type": "object",
         "properties": {
@@ -2747,10 +3273,12 @@ TOOLS = [
         "properties": {
             "text": {"type": "string", "description": "Text to type (max 2000 chars)"},
             "submit": {"type": "boolean", "description": "Press Enter after typing (default false)"},
+            "field_hint": {"type": "string", "description": "Substring of the intended field's placeholder / aria-label / tag — typing is refused when the focused field does not match it"},
+            "confirm_not_posted": {"type": "boolean", "description": "ONLY after verifying the first identical submit did NOT land: retry an otherwise-refused duplicate submit (default false)"},
             "dry_run": {"type": "boolean", "description": "Plan only, type nothing (default false)"},
         },
         "required": [],
-    }, "PHYSICAL typing (Gaussian per-character delays via human_input.py) — click the field first with browser_human_click. Use when CDP browser_type is ignored by the site. Arguments: text (required, max 2000 chars), submit (optional), dry_run (optional)."),
+    }, "PHYSICAL typing (Gaussian per-character delays via human_input.py) — click the field first with browser_human_click. Use when CDP browser_type is ignored by the site. The focused field is reported (focused_field) and, when field_hint is given, typing is refused on a focus mismatch. An identical submit=true to the same page within 600 s is refused like browser_type (duplicate-submit guard) unless confirm_not_posted=true. Arguments: text (required, max 2000 chars), submit (optional), field_hint (optional), confirm_not_posted (optional), dry_run (optional)."),
     ("browser_key", tool_browser_key, {
         "type": "object",
         "properties": {
