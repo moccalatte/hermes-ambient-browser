@@ -1226,6 +1226,7 @@ def _restore_on_exit() -> dict:
                 state.get("tabs") or {}, str(os.getpid()),
                 bool(_PROC.get("clicked")), blanks, visible)
             n_pages = len(pages)
+            closed_tids = set()
             for tid in sorted(cands):
                 t = live.get(tid)
                 if t is None:
@@ -1239,8 +1240,23 @@ def _restore_on_exit() -> dict:
                     break
                 if _close_target(tid):
                     out["closed"].append(t.get("url", tid))
+                    closed_tids.add(tid)
                     _log(f"exit closed tab {t.get('url', tid)!r} "
                          f"title={t.get('title', '')[:60]!r}")
+            # v1.3.5 race fix: the /json/close ACK races Chrome actually
+            # removing the tab from /json/list (a re-list right after
+            # close still shows it — the Dec 3 agent run reported the X
+            # tab as "remaining" although it was already gone). Settle,
+            # then re-attempt any closed tab (by ID, not URL — duplicate
+            # URLs must not make the retry close a spared twin) that is
+            # still listed.
+            if closed_tids:
+                time.sleep(1.0)
+                settled_ids = {t.get("id") for t in _list_pages()}
+                if closed_tids & settled_ids:
+                    for tid in sorted(closed_tids & settled_ids):
+                        _close_target(tid)
+                    time.sleep(1.0)
             # Drop this process's record ONLY if its tab is actually
             # gone — v1.3.5: the old code popped unconditionally, so a
             # tab spared above (keep-list / last-tab) lost its owner
