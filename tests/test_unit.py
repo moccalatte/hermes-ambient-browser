@@ -106,7 +106,7 @@ check("restore: untouched agent tab -> restore_url",
 
 # ------------------------------------------------------------- tools/list
 names = [t[0] for t in m.TOOLS]
-check("21 tools registered", len(names) == 21)
+check("22 tools registered", len(names) == 22)
 check("tool names unique", len(set(names)) == len(names))
 check("new tools present",
       all(n in names for n in ("browser_scroll_to_end",
@@ -121,7 +121,7 @@ check("old tools still present",
                                "browser_list_tabs", "browser_done")))
 resp = m._handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 listed = resp["result"]["tools"]
-check("tools/list returns 21 tools", len(listed) == 21)
+check("tools/list returns 22 tools", len(listed) == 22)
 check("every description carries the VIA_TOOL_CALL prefix",
       all(t["description"].startswith(m.VIA_TOOL_CALL) for t in listed))
 check("initialize echoes a known protocol version",
@@ -134,7 +134,7 @@ check("unknown tool call is an error, not a crash",
       m._handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                  "params": {"name": "browser_nope", "arguments": {}}}
                 )["result"]["isError"] is True)
-check("server version is 1.3.7", m.VERSION == "1.3.7")
+check("server version is 1.3.8", m.VERSION == "1.3.8")
 
 # ------------------------------------------------------- scroll_to_end
 # Scripted metrics: (scrollHeight, articles, body_chars, scrollY, vh).
@@ -336,16 +336,42 @@ check("screenshot: prune keeps newest 20",
       len(kept) == 20)
 
 # ------------------------------------------------- wall wiring (open/wait)
+# v1.3.8: login verdicts come from _settled_login_status (settle +
+# re-probe), so the wiring tests stub that seam — the legacy
+# _page_probe stub alone can no longer produce a login verdict.
+def _wall_status(ws, wait_s=15.0, poll_s=2.0):
+    return {"verdict": "login_wall", "waited_s": 4.0, "probes": 2,
+            "evidence": {"url": "https://x.com/home", "title": "Log in to X",
+                         "articles": 0, "postLinks": 0, "bodyChars": 300,
+                         "hasPasswordInput": True, "loginUrl": False}}
+
+
+def _in_status(ws, wait_s=15.0, poll_s=2.0):
+    return {"verdict": "logged_in", "waited_s": 2.0, "probes": 2,
+            "evidence": {"url": "https://x.com/home", "title": "Home / X",
+                         "articles": 12, "postLinks": 5, "bodyChars": 8000,
+                         "hasPasswordInput": False, "loginUrl": False}}
+
+
+def _unverified_status(ws, wait_s=15.0, poll_s=2.0):
+    return {"verdict": "unverified", "waited_s": 6.0, "probes": 3,
+            "evidence": {"url": "https://x.com/home", "title": "",
+                         "articles": 0, "postLinks": 0, "bodyChars": 50,
+                         "hasPasswordInput": False, "loginUrl": False}}
+
+
 m.BASE = m.Path(tmpbase)  # keep BASE isolated from the real one
 m._navigate_and_wait = lambda tab, url, wait_s=8.0: {
     "url": url, "title": "Log in to X",
     "requested_url": url, "redirected": False}
 m._page_probe = lambda ws: ("Log in to X", 0, "Log in to X to see more")
+m._settled_login_status = _wall_status
 r = m.tool_browser_open({"url": "https://x.com/home"})
 check("browser_open: login wall reported, not hidden",
       r.get("ok") and r.get("wall") == "login"
       and "Login wall" in r.get("wall_hint", ""))
 m._page_probe = lambda ws: ("Home / X", 12, "some posts here")
+m._settled_login_status = _in_status
 r = m.tool_browser_open({"url": "https://x.com/home"})
 check("browser_open: clean page reports wall=none",
       r.get("ok") and r.get("wall") == "none")
@@ -353,10 +379,12 @@ check("browser_open: clean page reports wall=none",
 # browser_wait with 0 matches + login probe -> wall=login.
 m._page_probe = lambda ws: ("Log in to X", 0, "Log in to X to see more")
 m._cdp_eval = lambda ws, expr, timeout=5.0: 0
+m._settled_login_status = _wall_status
 r = m.tool_browser_wait({"selector": "article", "timeout_s": 5})
 check("browser_wait: 0 matches + wall probe -> wall=login",
       r.get("ok") and r.get("ready") is False and r.get("wall") == "login")
 m._page_probe = lambda ws: ("Home", 0, "empty page, nothing here")
+m._settled_login_status = _unverified_status
 r = m.tool_browser_wait({"selector": "article", "timeout_s": 5})
 check("browser_wait: 0 matches, no wall -> hint says selector may be wrong",
       r.get("wall") == "none" and "selector" in r.get("wall_hint", ""))
@@ -456,6 +484,7 @@ check("safe_collect ON: scroll harvest dedupes (3 unique)",
 # Safe ON, wall + 0 items -> honest refusal, not empty success.
 m._cdp_eval = make_safe_eval([{"items": []}])
 m._page_probe = lambda ws: ("Log in to X", 0, "Log in to X to see more")
+m._settled_login_status = _wall_status
 r = m.tool_browser_safe_collect({})
 check("safe_collect ON: login wall + 0 items -> refused with wall",
       r.get("ok") is False and "login" in r.get("error", "").lower())
@@ -524,6 +553,12 @@ check("safe_collect FB: provenance still live-dom",
       all(it.get("provenance") == "live-dom" for it in r["items"]))
 
 # browser_read stamps provenance + safe_mode stamped.
+# v1.3.8: read fast-paths on a structural evidence probe — stub that
+# seam so this provenance test does not run the settle loop.
+m._login_evidence = lambda ws: {
+    "title": "Home / X", "url": "https://x.com/home",
+    "readyState": "complete", "articles": 3, "postLinks": 5,
+    "bodyChars": 8000, "hasPasswordInput": False, "navLinks": 10}
 m._cdp_eval = lambda ws, expr, timeout=10.0: (
     "https://x.com/home" if "location.href" in expr else
     "Home / X" if "document.title" in expr else

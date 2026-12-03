@@ -133,6 +133,22 @@ OWN tab at exit, so there is no shared tab left on a random URL. The
 snapshot is still taken: tabs_before is the baseline the exit diff-close
 compares against. _decide_restore is retained as a pure function + unit
 tests only, as the record of the old guard.)
+(v1.3.8, Perbaikan Lanjutan B1-login, 2026-12-03: login verdicts now
+require settle + re-probe. Measured ground truth: X shows 0 articles
+until ~6 s AFTER readyState complete; FB/IG never reach readyState
+complete while content renders; Threads/LinkedIn feeds render 0
+<article> while logged in; IG feed text contains "masuk"/"Sign up"
+(ad copy). So a single instant probe + text markers CANNOT tell a
+login wall from a slow feed. New: _login_evidence (generic DOM
+signals — content present? password input? login URL? — no text
+markers, no per-site code), _classify_login (pure), and
+_settled_login_status (two consecutive agreeing probes before ANY
+verdict). browser_open/browser_read/browser_wait/browser_safe_collect
+report wall="login" ONLY on a confirmed login_wall verdict; anything
+else still loading/empty is "unverified" with an explicit
+wait-and-recheck hint, never a login claim. New tool
+browser_login_status: the explicit check an agent MUST call before
+claiming "not logged in" about any page.)
 (v1.3.7, D44 B1c — fixes for battery findings F1/F2/F5, 2026-12-03:
 (a) F1: _tidy_tabs never closes a baseline tab (in this process's
 tabs_before, or the previous process's via the hygiene file) — a
@@ -242,7 +258,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.7"
+VERSION = "1.3.8"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -1760,6 +1776,176 @@ def _page_probe(ws_url):
     return title, count, head
 
 
+# ------------------------------------------------------- login verdict (v1.3.8)
+# A "not logged in" claim is the most damaging instant verdict this
+# server can hand the model — it stops the whole task — so it must
+# never come from one instant probe. Measured ground truth (B1,
+# 2026-12-03, all six platforms logged in):
+#   - X: readyState complete at ~2 s, articles 0 until ~6 s.
+#   - FB/IG: readyState NEVER reaches complete while content renders.
+#   - Threads/LinkedIn: logged-in feeds render 0 <article> elements.
+#   - IG feed text contains "masuk" / "Sign up" (ad copy).
+# Consequences: (a) readyState is not a settle signal; (b) article
+# count is not a universal content signal; (c) login WORDS in page
+# text are not a wall signal. The verdict below therefore uses only
+# STRUCTURAL signals, is GENERAL (no per-site code, no site list),
+# and needs TWO consecutive agreeing probes before any terminal
+# verdict. Verdict semantics are operational:
+#   logged_in  — readable feed/content renders; proceed, never claim
+#                a login wall. (A logged-out-but-readable page also
+#                lands here: if content renders, the agent can read.)
+#   login_wall — a login FORM (password input) or a login URL shows
+#                INSTEAD of content, confirmed twice. Only this
+#                verdict licenses a "not logged in" report.
+#   unverified — page still loading or empty; wait and re-check, do
+#                NOT claim anything about login state.
+_LOGIN_URL_RE = re.compile(
+    r"/(login|signin|sign-in|sign_in|auth/login|uas/login|"
+    r"accounts/login|login\.php)(/|$|\?)", re.IGNORECASE)
+_CONTENT_BODY_CHARS = 1200  # logged-in feeds carry far more text
+
+
+_LOGIN_EVIDENCE_JS = """(() => {
+  const body = document.body;
+  const txt = body ? (body.innerText || '') : '';
+  return {
+    title: document.title,
+    url: location.href,
+    readyState: document.readyState,
+    articles: document.querySelectorAll('article, div[role="article"]').length,
+    postLinks: document.querySelectorAll('a[href*="/post/"], a[href*="/status/"]').length,
+    bodyChars: txt.length,
+    hasPasswordInput: !!document.querySelector('input[type="password"]'),
+    navLinks: document.querySelectorAll('header a, nav a').length
+  };
+})()"""
+
+
+def _login_evidence(ws_url):
+    """One structural probe of the managed tab. Never raises: on CDP
+    failure returns an evidence dict with an error flag (which
+    classifies as unverified, never as a wall)."""
+    try:
+        ev = _cdp_eval(ws_url, _LOGIN_EVIDENCE_JS, timeout=5.0) or {}
+    except Exception as e:
+        return {"error": str(e)[:200]}
+    if not isinstance(ev, dict):
+        return {"error": "non-dict evidence"}
+    ev.setdefault("title", "")
+    ev.setdefault("url", "")
+    ev.setdefault("articles", 0)
+    ev.setdefault("postLinks", 0)
+    ev.setdefault("bodyChars", 0)
+    ev.setdefault("hasPasswordInput", False)
+    ev.setdefault("navLinks", 0)
+    return ev
+
+
+def _classify_login(ev):
+    """Pure: structural evidence -> (verdict, evidence summary).
+
+    verdict is logged_in / login_wall / unverified. A single probe's
+    login_wall is only a CANDIDATE — _settled_login_status confirms it
+    with a second agreeing probe before it is reported.
+    """
+    if not isinstance(ev, dict) or ev.get("error"):
+        return "unverified", {"error": (ev or {}).get("error", "no evidence")}
+    try:
+        articles = int(ev.get("articles") or 0)
+        post_links = int(ev.get("postLinks") or 0)
+        body_chars = int(ev.get("bodyChars") or 0)
+    except (TypeError, ValueError):
+        return "unverified", {"error": "non-numeric evidence"}
+    has_pw = bool(ev.get("hasPasswordInput"))
+    url = str(ev.get("url") or "")
+    login_url = bool(_LOGIN_URL_RE.search(url))
+    content = (articles > 0 or post_links > 0
+               or body_chars >= _CONTENT_BODY_CHARS)
+    summary = {"articles": articles, "postLinks": post_links,
+               "bodyChars": body_chars, "hasPasswordInput": has_pw,
+               "loginUrl": login_url, "url": url,
+               "title": str(ev.get("title") or "")}
+    if content:
+        # Content renders: the page is readable. A stray password field
+        # elsewhere on a content page does not make it a wall.
+        return "logged_in", summary
+    if has_pw or login_url:
+        return "login_wall", summary
+    return "unverified", summary
+
+
+def _settled_login_status(ws_url, wait_s=15.0, poll_s=2.0):
+    """Wait + re-probe until TWO consecutive probes agree on a terminal
+    verdict (logged_in or login_wall), or the budget runs out.
+
+    Returns {verdict, waited_s, probes, evidence}. A verdict of
+    login_wall here is confirmed (two agreeing probes); unverified
+    means the page never settled into readable content OR a wall
+    inside the budget — report it as "wait and re-check", never as
+    "not logged in". Early-exits as soon as two probes agree, so a
+    fast feed costs ~one extra poll, not the full budget.
+    """
+    started = time.time()
+    wait_s = max(4.0, min(float(wait_s or 15.0), 60.0))
+    poll_s = max(1.0, min(float(poll_s or 2.0), 5.0))
+    probes = 0
+    last_verdict = None
+    agree = 0
+    last_ev = {}
+    while time.time() - started < wait_s:
+        ev = _login_evidence(ws_url)
+        probes += 1
+        verdict, summary = _classify_login(ev)
+        last_ev = summary
+        # A redirect in progress resets agreement: the URL changing
+        # between probes means the page has not settled.
+        if verdict == last_verdict:
+            agree += 1
+        else:
+            agree = 1
+            last_verdict = verdict
+        if verdict in ("logged_in", "login_wall") and agree >= 2:
+            break
+        if time.time() - started >= wait_s:
+            break
+        time.sleep(poll_s)
+    verdict = last_verdict or "unverified"
+    return {"verdict": verdict,
+            "waited_s": round(time.time() - started, 1),
+            "probes": probes, "evidence": last_ev}
+
+
+def _wall_from_login_status(status, title, text, article_count):
+    """Map a settled login status (+ the legacy text-marker wall check
+    for the NON-login kinds) to the legacy (wall, hint) pair.
+
+    wall == "login" ONLY when the settled verdict is a confirmed
+    login_wall. When the page is unverified, a "login" text-marker hit
+    is suppressed — an empty first read is NOT a login wall — while
+    captcha / challenge / rate_limit / error markers are still
+    reported with their wait-and-retry hints.
+    """
+    verdict = (status or {}).get("verdict", "unverified")
+    if verdict == "logged_in":
+        return "none", ""
+    if verdict == "login_wall":
+        return "login", _WALL_HINTS["login"]
+    wall, hint = _detect_wall(title, text, article_count)
+    if wall == "login":
+        return "none", (
+            "Page still loading or empty after waiting "
+            f"({(status or {}).get('waited_s', '?')} s, "
+            f"{(status or {}).get('probes', '?')} probes) — no login wall "
+            "confirmed. Wait and re-read; do NOT report 'not logged in'.")
+    if wall == "none":
+        return "none", (
+            "Page still loading or empty after waiting "
+            f"({(status or {}).get('waited_s', '?')} s, "
+            f"{(status or {}).get('probes', '?')} probes) — no wall "
+            "confirmed. Wait and re-read; do NOT report 'not logged in'.")
+    return wall, hint
+
+
 # JS for browser_read_replies: expand "show more replies" buttons
 # (EN + JA — Dre's X UI is Japanese — + ID) and scroll to load more.
 # Scroll/click here are the same deterministic CDP interaction the
@@ -2163,6 +2349,51 @@ def _fail(error: str) -> dict:
     return {"ok": False, "error": str(error)[:500]}
 
 
+def tool_browser_login_status(args: dict) -> dict:
+    """v1.3.8 — the explicit login check. Call this BEFORE claiming
+    anything about login state ("not logged in", "login wall",
+    "session expired"): it waits for the page to settle and re-probes
+    until two consecutive probes agree. Only a verdict of login_wall
+    (a login form / login URL INSTEAD of content, confirmed twice)
+    licenses a "not logged in" report. logged_in means readable
+    content renders — proceed. unverified means the page never
+    settled inside the budget — wait and call again, do NOT claim a
+    login state. General: works on any site, no per-site code."""
+    try:
+        a = args or {}
+        wait_s = float(a.get("wait_s") or 30)
+        wait_s = max(4.0, min(wait_s, 60.0))
+        _tidy_tabs()
+        tab = _managed_tab()
+        ws_url = tab.get("webSocketDebuggerUrl")
+        status = _settled_login_status(ws_url, wait_s=wait_s)
+        verdict = status["verdict"]
+        if verdict == "login_wall":
+            guidance = ("CONFIRMED login wall (login form / login URL "
+                        "instead of content, two agreeing probes). Report "
+                        "'login expired, human re-login needed'. Never type "
+                        "a password, never try to log in, never work "
+                        "around it.")
+        elif verdict == "logged_in":
+            guidance = ("Logged in: readable content renders on this page. "
+                        "Proceed with the task; do NOT claim a login wall.")
+        else:
+            guidance = ("UNVERIFIED: page still loading or empty after "
+                        f"{status['waited_s']} s ({status['probes']} "
+                        "probes). Do NOT report 'not logged in' — wait and "
+                        "call browser_login_status again, or re-read the "
+                        "page after browser_wait.")
+        return _ok(url=status["evidence"].get("url", ""),
+                   title=status["evidence"].get("title", ""),
+                   login_status=verdict,
+                   login_evidence=status["evidence"],
+                   login_waited_s=status["waited_s"],
+                   login_probes=status["probes"],
+                   guidance=guidance)
+    except Exception as e:
+        return _fail(f"browser_login_status: {e}")
+
+
 def tool_browser_open(args: dict) -> dict:
     try:
         url = (args or {}).get("url", "")
@@ -2190,19 +2421,30 @@ def tool_browser_open(args: dict) -> dict:
             note += (f" NOTE: the requested URL redirected to "
                      f"{info['url']} — answer from the page actually "
                      f"loaded, not from the requested URL.")
-        # v1.2.0: report a login/captcha wall honestly instead of
-        # letting the model mistake it for an empty feed.
+        # v1.3.8: a login verdict needs settle + re-probe (two agreeing
+        # probes). A single instant probe cannot tell a slow feed from
+        # a wall — see _settled_login_status. wall="login" ONLY on a
+        # confirmed login_wall verdict.
+        login_status = {"verdict": "unverified", "waited_s": 0,
+                        "probes": 0, "evidence": {}}
         wall, wall_hint = "none", ""
         try:
-            ptitle, pcount, phead = _page_probe(tab.get("webSocketDebuggerUrl"))
-            wall, wall_hint = _detect_wall(
-                ptitle or info.get("title", ""), phead, pcount)
+            ws = tab.get("webSocketDebuggerUrl")
+            login_status = _settled_login_status(ws, wait_s=15.0)
+            ptitle, pcount, phead = _page_probe(ws)
+            wall, wall_hint = _wall_from_login_status(
+                login_status, ptitle or info.get("title", ""), phead,
+                pcount)
         except Exception:
             pass
         return _ok(url=info["url"], title=info.get("title", ""),
                    requested_url=info.get("requested_url", url),
                    redirected=bool(info.get("redirected")),
-                   wall=wall, wall_hint=wall_hint, note=note)
+                   wall=wall, wall_hint=wall_hint, note=note,
+                   login_status=login_status["verdict"],
+                   login_evidence=login_status["evidence"],
+                   login_waited_s=login_status["waited_s"],
+                   login_probes=login_status["probes"])
     except Exception as e:
         return _fail(f"browser_open: {e}")
 
@@ -2228,23 +2470,31 @@ def tool_browser_wait(args: dict) -> dict:
             if count > 0:
                 break
             time.sleep(1.0)
-        # v1.2.0: 0 matches after the full wait usually means a wall, a
-        # dead page, or a wrong selector — say which one it is.
+        # v1.3.8: 0 matches after the full wait usually means a wall, a
+        # dead page, or a wrong selector — say which one it is, from a
+        # SETTLED login verdict, never a single instant probe.
         wall, wall_hint = "none", ""
+        login_status = {"verdict": "logged_in" if count > 0 else "unverified",
+                        "waited_s": 0, "probes": 0, "evidence": {}}
         if count == 0:
             try:
+                login_status = _settled_login_status(ws_url, wait_s=6.0)
                 ptitle, pcount, phead = _page_probe(ws_url)
-                wall, wall_hint = _detect_wall(ptitle, phead, pcount)
-                if wall == "none":
+                wall, wall_hint = _wall_from_login_status(
+                    login_status, ptitle, phead, pcount)
+                if wall == "none" and login_status["verdict"] == "unverified":
                     wall_hint = ("No content matched and no login/captcha "
                                  "wall was detected — the selector may be "
                                  "wrong for this page, or the page loads "
-                                 "slowly; try another selector.")
+                                 "slowly; try another selector. Do NOT "
+                                 "report 'not logged in'.")
             except Exception:
                 pass
         return _ok(selector=selector, count=count,
                    waited_s=round(time.time() - started, 1), ready=count > 0,
-                   wall=wall, wall_hint=wall_hint)
+                   wall=wall, wall_hint=wall_hint,
+                   login_status=login_status["verdict"],
+                   login_evidence=login_status["evidence"])
     except Exception as e:
         return _fail(f"browser_wait: {e}")
 
@@ -2549,8 +2799,13 @@ def tool_browser_read(args: dict) -> dict:
             block = youtube_titles_block(titles, url)
             if block:
                 text = block + "\n\n" + text
-        # v1.2.0: wall classification rides along so a blocked page is
-        # never reported as an empty-but-loaded page.
+        # v1.3.8: wall classification rides along so a blocked page is
+        # never reported as an empty-but-loaded page — but a "login"
+        # verdict needs settle + re-probe. Fast path: content present
+        # on the first structural probe means this read IS readable
+        # (verdict logged_in, wall none). Slow path: no content means
+        # run the full settled check before ANY wall claim, so a slow
+        # feed is never reported as a login wall.
         try:
             count = int(_cdp_eval(
                 ws_url,
@@ -2558,9 +2813,29 @@ def tool_browser_read(args: dict) -> dict:
                 timeout=5.0) or 0)
         except Exception:
             count = 0
-        wall, wall_hint = _detect_wall(title, text, count)
+        login_status = {"verdict": "unverified", "waited_s": 0,
+                        "probes": 0, "evidence": {}}
+        try:
+            first = _login_evidence(ws_url)
+            first_verdict, first_summary = _classify_login(first)
+            if first_verdict == "logged_in":
+                login_status = {"verdict": "logged_in", "waited_s": 0,
+                                "probes": 1, "evidence": first_summary}
+                wall, wall_hint = "none", ""
+            else:
+                login_status = _settled_login_status(ws_url, wait_s=6.0)
+                wall, wall_hint = _wall_from_login_status(
+                    login_status, title, text, count)
+        except Exception:
+            wall, wall_hint = _detect_wall(title, text, count)
+            if wall == "login":
+                wall, wall_hint = "none", (
+                    "Login verdict unavailable (probe failed) — do NOT "
+                    "report 'not logged in'; wait and re-read.")
         out = _ok(url=url, title=title, text=text[:max_chars],
-                  wall=wall, wall_hint=wall_hint)
+                  wall=wall, wall_hint=wall_hint,
+                  login_status=login_status["verdict"],
+                  login_evidence=login_status["evidence"])
         out.update(_safe_provenance())  # D41: live-dom stamp
         return out
     except Exception as e:
@@ -3650,10 +3925,16 @@ def tool_browser_safe_collect(args: dict) -> dict:
         items = [seen[k] for k in order[:max_items]]
         truncated = total_found > len(items)
         wall, wall_hint = "none", ""
+        login_status = {"verdict": "unverified", "waited_s": 0,
+                        "probes": 0, "evidence": {}}
         if total_found == 0:
             try:
+                # v1.3.8: 0 items is not a wall until settle + re-probe
+                # confirms it — a slow feed collects 0 items too.
+                login_status = _settled_login_status(ws_url, wait_s=6.0)
                 ptitle, pcount, phead = _page_probe(ws_url)
-                wall, wall_hint = _detect_wall(ptitle or title, phead, pcount)
+                wall, wall_hint = _wall_from_login_status(
+                    login_status, ptitle or title, phead, pcount)
             except Exception:
                 pass
             if wall != "none":
@@ -3664,7 +3945,9 @@ def tool_browser_safe_collect(args: dict) -> dict:
                   returned=len(items), items=items,
                   truncated=truncated,
                   more_remaining=bool(truncated),
-                  wall=wall, wall_hint=wall_hint)
+                  wall=wall, wall_hint=wall_hint,
+                  login_status=login_status["verdict"],
+                  login_evidence=login_status["evidence"])
         out.update(_safe_provenance())
         if not safe:
             out["provenance_note"] = (
@@ -3683,7 +3966,14 @@ TOOLS = [
             "url": {"type": "string", "description": "Full https URL to open, e.g. https://x.com/home"},
         },
         "required": ["url"],
-    }, "USE THIS FIRST for any web browsing — open a web page in this session's OWN browser tab (exclusive to this agent session; no other session can steer it). The persistent Chrome is already logged in. Use this to open X, Threads, Facebook, or any page — do NOT use browser_exec or browser_cdp, and do not open new tabs yourself. Arguments: url (full https URL, required). Returns the page title and URL after load, plus wall (none/login/captcha/challenge/rate_limit/error): if wall is not none, the page is blocked — report the block, do not invent content."),
+    }, "USE THIS FIRST for any web browsing — open a web page in this session's OWN browser tab (exclusive to this agent session; no other session can steer it). The persistent Chrome is already logged in. Use this to open X, Threads, Facebook, or any page — do NOT use browser_exec or browser_cdp, and do not open new tabs yourself. Arguments: url (full https URL, required). Returns the page title and URL after load, plus login_status (logged_in/login_wall/unverified, settled by wait + re-probe) and wall (none/login/captcha/challenge/rate_limit/error). wall='login' appears ONLY on a confirmed login wall — if login_status is 'unverified', the page simply had not settled: wait and re-read, do NOT report 'not logged in'."),
+    ("browser_login_status", tool_browser_login_status, {
+        "type": "object",
+        "properties": {
+            "wait_s": {"type": "number", "description": "Max seconds to wait for the page to settle (default 30, max 60)"},
+        },
+        "required": [],
+    }, "Check whether the current page is logged in — call this BEFORE claiming anything about login state ('not logged in', 'login wall', 'session expired'). It waits for the page to settle and re-probes until two consecutive probes agree, then returns login_status (logged_in/login_wall/unverified) with evidence (articles, postLinks, bodyChars, hasPasswordInput, loginUrl, url, title) and guidance. ONLY login_wall licenses a 'not logged in' report; logged_in means readable content renders — proceed; unverified means wait and call again, never claim a login state. Works on any site. No arguments needed (wait_s default 30)."),
     ("browser_wait", tool_browser_wait, {
         "type": "object",
         "properties": {
@@ -3691,7 +3981,7 @@ TOOLS = [
             "timeout_s": {"type": "number", "description": "Max seconds to wait (default 30)"},
         },
         "required": [],
-    }, "Wait until page content appears in your own tab. Feeds like X load their posts seconds AFTER the page loads, so ALWAYS call this after browser_open before reading or clicking — otherwise you will see an empty page and wrongly conclude there is a login wall. Arguments: selector (CSS selector, default 'article'), timeout_s (default 30). On Threads the feed items are NOT <article> elements — wait on 'a[href*=\"/post/\"]' there instead. On YouTube wait on 'a[href*=\"/watch?\"]'; on Facebook on 'div[role=\"article\"]'. Returns how many matches were found, plus wall when nothing matched (login/captcha/challenge/rate_limit/error) so you know WHY it is empty."),
+    }, "Wait until page content appears in your own tab. Feeds like X load their posts seconds AFTER the page loads, so ALWAYS call this after browser_open before reading or clicking — otherwise you will see an empty page and wrongly conclude there is a login wall. Arguments: selector (CSS selector, default 'article'), timeout_s (default 30). On Threads the feed items are NOT <article> elements — wait on 'a[href*=\"/post/\"]' there instead. On YouTube wait on 'a[href*=\"/watch?\"]'; on Facebook on 'div[role=\"article\"]'. Returns how many matches were found, plus login_status (settled by wait + re-probe) and wall when nothing matched (login/captcha/challenge/rate_limit/error) so you know WHY it is empty. wall='login' appears ONLY on a confirmed login wall; 'unverified' means wait and re-check, never report 'not logged in'."),
     ("browser_scroll", tool_browser_scroll, {
         "type": "object",
         "properties": {
@@ -3730,7 +4020,7 @@ TOOLS = [
             "max_chars": {"type": "integer", "description": "Max characters of body text to return"},
         },
         "required": [],
-    }, "Read the current page in your own tab: URL, title, and body text. Use after browser_open/browser_wait/browser_scroll to see what is on the page. Arguments: max_chars (default 4000). The result also carries wall (none/login/captcha/challenge/rate_limit/error): if wall is not none, the page is blocked — report the block, do not invent content."),
+    }, "Read the current page in your own tab: URL, title, and body text. Use after browser_open/browser_wait/browser_scroll to see what is on the page. Arguments: max_chars (default 4000). The result also carries login_status (logged_in/login_wall/unverified, settled by wait + re-probe) and wall (none/login/captcha/challenge/rate_limit/error): wall='login' appears ONLY on a confirmed login wall — if login_status is 'unverified', the page had not settled; wait and re-read, do NOT report 'not logged in'."),
     ("browser_safe_collect", tool_browser_safe_collect, {
         "type": "object",
         "properties": {
