@@ -133,6 +133,19 @@ OWN tab at exit, so there is no shared tab left on a random URL. The
 snapshot is still taken: tabs_before is the baseline the exit diff-close
 compares against. _decide_restore is retained as a pure function + unit
 tests only, as the record of the old guard.)
+(v1.3.5: the v1.3.3 design never closed tabs in practice — the server is
+ONE long-lived process (no per-session process), the snapshot taken at
+server start froze agent leftovers into tabs_before (baseline poisoning),
+owner records of dead processes were pruned away (attribution loss), and
+browser_done was often never called. So now: (a) a startup orphan sweep
+closes registry tabs of dead processes ("close before"); (b) the exit
+diff-close also closes unattributed post-snapshot tabs that are not the
+currently-visible tab (a tab Dre is looking at is visible; keep-list
+matches are always spared; the last page tab is never closed); (c)
+attribution records for LIVE tabs are never pruned; (d) browser_done
+returns the CDP-verified remaining tab list, so a false "done" is
+impossible to report. Dre's tabs are protected by keep-tabs.txt (the
+explicit registry) + the visible-tab rule + tabs_before.)
 
 Transport is pure stdlib: urllib for /json/*, a minimal WebSocket client
 (socket + struct) for CDP Runtime.evaluate / Page.navigate, and newline-
@@ -192,7 +205,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -362,6 +375,33 @@ def _close_target(tid: str) -> bool:
         except Exception:
             continue
     return False
+
+
+def _visible_tab_ids(pages: list[dict]) -> set:
+    """Ids of tabs whose document is currently visible (the foreground tab).
+
+    v1.3.5: the only per-tab signal that can protect a tab Dre is looking
+    at right now. Best-effort: a tab whose visibility cannot be read is
+    treated as visible (safe default — never closed on a failed read).
+    Only the foreground tab of the focused window reports 'visible'; a
+    tab in an unfocused/minimised window reports 'hidden', so visibility
+    is a complement to keep-tabs.txt, not a replacement for it.
+    """
+    vis = set()
+    for t in pages:
+        tid = t.get("id")
+        if not tid:
+            continue
+        ws = t.get("webSocketDebuggerUrl")
+        if not ws:
+            vis.add(tid)
+            continue
+        try:
+            if _cdp_eval(ws, "document.visibilityState", timeout=3.0) == "visible":
+                vis.add(tid)
+        except Exception:
+            vis.add(tid)
+    return vis
 
 
 # ------------------------------------------------------- CDP client (stdlib)
@@ -669,7 +709,8 @@ def _ensure_large_window(tab: dict) -> None:
 
 def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
                         seen: dict, tabs_by_pid: dict, my_pid: str,
-                        clicked: bool, blank_ids: set | None = None) -> set:
+                        clicked: bool, blank_ids: set | None = None,
+                        visible_ids: set | None = None) -> set:
     """Pure: which tab ids may this process close at exit?
 
     - its own tab: always (it created it);
@@ -679,10 +720,18 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
       only be agent chrome);
     - a tab attributed to a DEAD process (orphan: its owner crashed
       before cleanup; nobody else will ever close it).
+    - v1.3.5: a tab that appeared after its snapshot and is NOT the
+      currently-visible tab, even when unattributed. Attribution is lost
+      when a server process dies mid-turn (its records are pruned); an
+      unattributed background tab that appeared after the snapshot can
+      only be agent chrome — Dre's pre-existing tabs are in before_ids,
+      and a tab Dre is looking at is visible (visible_ids).
     Never: tabs from before (Dre's), tabs owned by a LIVE other process,
-    tabs with no attribution at all.
+    the currently-visible tab. (Keep-list matches are filtered by the
+    caller, which knows the tab URLs.)
     """
     blank_ids = blank_ids or set()
+    visible_ids = visible_ids or set()
     out = set()
     live_other = {tid for pid, tid in (tabs_by_pid or {}).items()
                   if pid != my_pid and _pid_alive(pid)}
@@ -693,12 +742,15 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
         if own_tab and tid == own_tab:
             out.add(tid)
             continue
-        if tid in before_ids or tid in live_other:
+        if tid in before_ids or tid in live_other or tid in visible_ids:
             continue
         owner = (seen or {}).get(tid)
         if owner == my_pid and (clicked or tid in blank_ids):
             out.add(tid)
         elif owner is not None and not _pid_alive(owner):
+            out.add(tid)
+        elif owner is None:
+            # v1.3.5: unattributed post-snapshot background tab.
             out.add(tid)
     return out
 
@@ -832,6 +884,88 @@ def _managed_tab() -> dict:
         return tab
 
 
+def _orphan_candidates(live_ids: set, registry: dict, my_pid: str,
+                       visible_ids: set | None = None) -> set:
+    """Pure: which live tab ids are agent orphans (close-before sweep)?
+
+    v1.3.5. `registry` maps tab id -> owner pid (or None when the tab is
+    recorded as agent-created but its owner pid is unknown — the
+    `created` / `created_by_agent` lists). A tab is an orphan when its
+    owner is missing or dead: its server process died mid-turn and never
+    ran exit cleanup, so nobody else will ever close it. Never: the
+    currently-visible tab (Dre may be looking at it), tabs owned by a
+    LIVE process (my own pid included — my own tab is still in use).
+    Keep-list matches are filtered by the caller, which knows URLs.
+    """
+    visible_ids = visible_ids or set()
+    out = set()
+    for tid, owner in (registry or {}).items():
+        if tid not in live_ids or tid in visible_ids:
+            continue
+        if owner is not None and str(owner) == str(my_pid):
+            continue
+        if owner is None or not _pid_alive(owner):
+            out.add(tid)
+    return out
+
+
+def _sweep_orphans() -> list:
+    """Close-before (v1.3.5): reap agent tabs orphaned by dead processes.
+
+    Runs once per server process, on first use (called from
+    _snapshot_tabs). A server process that is killed mid-turn never runs
+    its exit cleanup; its own tab + claimed tabs stay open, and the next
+    tidy prunes their owner records away — so they become unattributed
+    and immortal (the Dec 2026 leftover-tabs incident: 9 tabs). The
+    sweep closes every live tab recorded in STATE (created / tabs /
+    seen) or HYGIENE (created_by_agent) whose owner is dead or unknown.
+    Never touches keep-list matches, the visible tab, this process's own
+    tab, or the last page tab. Returns the closed URLs (audit).
+    """
+    closed = []
+    try:
+        with _state_lock():
+            state = _load_state()
+            rec = _load_hygiene()
+            registry = {}
+            for tid in (state.get("created") or []):
+                registry.setdefault(tid, None)
+            for pid, tid in (state.get("tabs") or {}).items():
+                registry.setdefault(tid, pid)
+            for tid, pid in (state.get("seen") or {}).items():
+                registry.setdefault(tid, pid)
+            for tid in (rec.get("created_by_agent") or []):
+                registry.setdefault(tid, None)
+            if not registry:
+                return closed
+            pages = _list_pages()
+            live = {t.get("id"): t for t in pages}
+            pats = _keep_patterns()
+            visible = _visible_tab_ids(pages)
+            own = _PROC.get("own_tab")
+            cands = _orphan_candidates(set(live), registry,
+                                       str(os.getpid()), visible)
+            for tid in sorted(cands):
+                t = live.get(tid)
+                if t is None or tid == own:
+                    continue
+                if any(p in (t.get("url") or "") for p in pats):
+                    continue
+                if len(live) - len(closed) <= 1:
+                    _log("orphan sweep skipped (last page tab)")
+                    break
+                if _close_target(tid):
+                    closed.append(t.get("url", tid))
+                    _log(f"orphan sweep closed {t.get('url', tid)!r} "
+                         f"title={t.get('title', '')[:60]!r}")
+                    live.pop(tid, None)
+            if closed:
+                _log(f"orphan sweep closed {len(closed)} tabs")
+    except Exception as e:
+        _log(f"orphan sweep failed: {e}")
+    return closed
+
+
 def _tidy_tabs() -> int:
     """Reap agent tabs whose owner process is DEAD + spare blanks.
 
@@ -895,9 +1029,14 @@ def _tidy_tabs() -> int:
                              f"(owner pid {owner})")
                         live.pop(tid, None)
             # Prune dead records: drop tabs/seen/created entries whose tab
-            # is gone, and drop tabs entries of dead pids.
+            # is gone. v1.3.5: NEVER drop a record for a LIVE tab, even
+            # when its owner pid is dead — that record is the orphan
+            # marker the next tidy / sweep uses to close the tab. (The
+            # old code dropped dead-pid records here, so a tab that
+            # survived the close loop above became unattributed and
+            # immortal — the Dec 2026 leftover-tabs incident.)
             tabs_map = {pid: tid for pid, tid in tabs_map.items()
-                        if tid in live and _pid_alive(pid)}
+                        if tid in live}
             state["tabs"] = tabs_map
             state["seen"] = seen
             state["created"] = [i for i in created
@@ -996,6 +1135,11 @@ def _snapshot_tabs() -> dict:
         _PROC["restore_title"] = rec["restore_title"]
         _log(f"hygiene snapshot {len(rec['tabs_before'])} tabs "
              f"(own tab not created yet)")
+        # v1.3.5 close-before: reap agent tabs orphaned by dead processes
+        # before this process starts working (see _sweep_orphans).
+        swept = _sweep_orphans()
+        if swept:
+            _log(f"snapshot sweep closed {len(swept)} orphan tabs")
         return rec
     except Exception as e:
         _log(f"hygiene snapshot failed: {e}")
@@ -1051,12 +1195,16 @@ def _restore_on_exit() -> dict:
 
     Only runs if this process created/used a tab at all. Never closes
     Dre's tabs (they are in tabs_before), never closes a keep-list
-    match, never closes a tab owned by a LIVE other process, and never
-    closes the last remaining page tab (closing it quits Chrome —
-    clear-tabs.py, 2026-11-14). Every close is logged with URL+title.
+    match, never closes the currently-visible tab, never closes a tab
+    owned by a LIVE other process, and never closes the last remaining
+    page tab (closing it quits Chrome — clear-tabs.py, 2026-11-14).
+    Every close is logged with URL+title. v1.3.5: re-lists tabs after
+    closing and returns the CDP-verified remainder, so a false "done"
+    is impossible to report.
     Returns a summary dict; "restored" stays None for compat.
     """
-    out = {"restored": None, "closed": [], "skipped": None}
+    out = {"restored": None, "closed": [], "skipped": None,
+           "remaining": [], "remaining_count": 0}
     own = _PROC.get("own_tab")
     if not own and not _PROC.get("navigated"):
         return out
@@ -1072,10 +1220,11 @@ def _restore_on_exit() -> dict:
                 before = {t.get("id") for t in rec0.get("tabs_before") or []}
             blanks = {tid for tid, t in live.items()
                       if t.get("url") in ("about:blank", "chrome://newtab/")}
+            visible = _visible_tab_ids(pages)
             cands = _cleanup_candidates(
                 set(live), before, own, state.get("seen") or {},
                 state.get("tabs") or {}, str(os.getpid()),
-                bool(_PROC.get("clicked")), blanks)
+                bool(_PROC.get("clicked")), blanks, visible)
             n_pages = len(pages)
             for tid in sorted(cands):
                 t = live.get(tid)
@@ -1092,15 +1241,27 @@ def _restore_on_exit() -> dict:
                     out["closed"].append(t.get("url", tid))
                     _log(f"exit closed tab {t.get('url', tid)!r} "
                          f"title={t.get('title', '')[:60]!r}")
-            # Drop this process's records (its tab is closed; its seen
-            # claims die with it — claimed tabs it did not close stay
-            # attributed to a now-dead pid, so the next tidy reaps them).
+            # Drop this process's record ONLY if its tab is actually
+            # gone — v1.3.5: the old code popped unconditionally, so a
+            # tab spared above (keep-list / last-tab) lost its owner
+            # record and became unattributed forever.
+            after = _list_pages()
+            live_after = {t.get("id") for t in after}
             tabs_map = state.get("tabs") or {}
-            tabs_map.pop(str(os.getpid()), None)
+            if tabs_map.get(str(os.getpid())) not in live_after:
+                tabs_map.pop(str(os.getpid()), None)
             state["tabs"] = tabs_map
             state["created"] = [i for i in (state.get("created") or [])
-                                if i in live and i != own]
+                                if i in live_after and i != own]
             _save_state(state)
+            # v1.3.5 verification: CDP-verified remainder, not a claim.
+            out["remaining"] = [t.get("url", t.get("id")) for t in after]
+            out["remaining_count"] = len(after)
+            leftover = [u for u in out["remaining"]
+                        if not any(p in u for p in pats)]
+            if leftover:
+                _log(f"exit leftover tabs remain ({len(leftover)}): "
+                     f"{leftover[:5]}")
             rec = _load_hygiene()
             rec["consumed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             _save_hygiene(rec)
@@ -2567,8 +2728,11 @@ def tool_browser_done(args: dict) -> dict:
     _cleanup_candidates). The server runs the same cleanup when its
     process exits, and the on_session_end hook runs it at turn end.
     Never closes Dre's tabs (in tabs_before), never a keep-list match,
-    never a tab owned by a live other process. v1.3.3: no restore
-    navigation — the shared tab is gone; each session closes its own.
+    never the currently-visible tab, never a tab owned by a live other
+    process. v1.3.3: no restore navigation — the shared tab is gone;
+    each session closes its own. v1.3.5: returns the CDP-verified
+    remaining tab list — the agent must report `remaining`, never claim
+    closure it did not verify.
     """
     try:
         _tidy_tabs()
@@ -2576,7 +2740,9 @@ def tool_browser_done(args: dict) -> dict:
         _PROC["navigated"] = False  # done once; exit-time cleanup must not repeat
         _PROC["own_tab"] = None
         return _ok(restored=out.get("restored"), closed=out.get("closed", []),
-                   skipped=out.get("skipped"))
+                   skipped=out.get("skipped"),
+                   remaining=out.get("remaining", []),
+                   remaining_count=out.get("remaining_count", 0))
     except Exception as e:
         return _fail(f"browser_done: {e}")
 

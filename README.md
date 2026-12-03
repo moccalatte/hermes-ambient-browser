@@ -324,6 +324,26 @@ spawns a fresh server on the next session.
   http://127.0.0.1:9222/json/version`); if it fails, restart Chrome the
   way you normally do — never from an agent session.
 
+## Tab hygiene (v1.3.5)
+
+Agents must close tabs **before** and **after** using the browser —
+leftover tabs grow RAM and cause collisions. The server enforces it:
+
+- **Before:** on first use, an orphan sweep closes agent tabs recorded
+  in the tab state whose owner process is dead (a killed server never
+  runs exit cleanup). Never touches keep-list matches, the visible tab,
+  or the last page tab.
+- **After:** `browser_done` (and server exit) closes the server's own
+  tab, tabs it opened, dead-owner orphans, and unattributed background
+  tabs that appeared after the snapshot. It returns the **CDP-verified
+  remaining tab list** — the agent reports `remaining`, never claims
+  closure it did not verify.
+- **Dre's tabs are protected** by three rules: tabs open before the
+  snapshot (`tabs_before`), the currently-visible tab (the one Dre is
+  looking at), and `~/.config/browser-tools/keep-tabs.txt` — one URL
+  pattern per line, the explicit registry for tabs that must survive
+  (pinned tabs cannot be seen via CDP, so register them here).
+
 ## Limits
 
 Be aware of these before you rely on it:
