@@ -263,7 +263,7 @@ class HumanToolsTest(unittest.TestCase):
         self.assertTrue(out["path"].endswith(".png"))
 
     def test_tools_list_has_new_tools_and_version(self):
-        self.assertEqual(self.mod.VERSION, "1.3.5")
+        self.assertEqual(self.mod.VERSION, "1.3.6")
         names = [t[0] for t in self.mod.TOOLS]
         for want in ("browser_point", "browser_screenshot",
                      "browser_human_click", "browser_human_scroll",
@@ -272,7 +272,7 @@ class HumanToolsTest(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         resp = self.mod._handle({"method": "initialize", "id": 1,
                                  "params": {"protocolVersion": "2024-11-05"}})
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "1.3.5")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "1.3.6")
         listed = self.mod._handle({"method": "tools/list", "id": 2})
         listed_names = [t["name"] for t in listed["result"]["tools"]]
         self.assertIn("browser_human_click", listed_names)

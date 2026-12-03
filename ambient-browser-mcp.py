@@ -133,6 +133,14 @@ OWN tab at exit, so there is no shared tab left on a random URL. The
 snapshot is still taken: tabs_before is the baseline the exit diff-close
 compares against. _decide_restore is retained as a pure function + unit
 tests only, as the record of the old guard.)
+(v1.3.6: D44 turn lock enforced in this server — every browser-driving
+tools/call acquires the D44 file lock first (browser_list_tabs is
+read-only and ungated); browser_done releases it, as does server exit
+and 30 min idle; fail-closed when the lock module is missing.
+browser_done now returns CDP-verified closed_verified[] + still_open[]
+(§5.2), the orphan sweep never touches the legacy managed tab (§5.3),
+and every tab the exit leaves open gets one audit log line with its
+skip reason (§5.5). See d44/b3-lock-tests/mcp-lock-integration.md.)
 (v1.3.5: the v1.3.3 design never closed tabs in practice — the server is
 ONE long-lived process (no per-session process), the snapshot taken at
 server start froze agent leftovers into tabs_before (baseline poisoning),
@@ -205,7 +213,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.5"
+VERSION = "1.3.6"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -341,6 +349,93 @@ def _log(msg: str) -> None:
         print(f"ambient-browser-mcp: {msg}", file=sys.stderr, flush=True)
     except Exception:
         pass
+
+
+# ------------------------------------------------------- D44 turn lock (v1.3.6)
+# One Chrome window, one browser-driving session at a time (D44-tab-close).
+# The live gateway runs ONE long-lived MCP server for all sessions, so the
+# turn lock must be enforced HERE — every browser-driving tools/call
+# acquires the D44 file lock first (see d44/b3-lock-tests/
+# mcp-lock-integration.md). browser_list_tabs is read-only and ungated.
+# Fail-closed: if the lock module cannot be loaded, ALL browser-driving
+# tools are refused with 'd44 lock module missing' — never drive without
+# a lock. Lock dir: /home/morph/workspace/d44-browser-lock
+# (env D44_LOCK_DIR overrides it, for tests).
+D44_LOCK_IDLE_S = 1800          # 30 min without a driving call -> release
+D44_LOCK_WAIT_S = 120           # max wait for a busy lock before refusing
+
+
+def _load_d44_lock():
+    """Load d44_browser_lock.py from beside this file (potion deploy dir)
+    or ~/.local/share/browser-tools. Returns the module or None."""
+    import importlib.util
+    for cand in (Path(__file__).resolve().parent / "d44_browser_lock.py",
+                 Path.home() / ".local" / "share" / "browser-tools"
+                 / "d44_browser_lock.py"):
+        try:
+            if cand.is_file():
+                spec = importlib.util.spec_from_file_location(
+                    "d44_browser_lock", str(cand))
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return mod
+        except Exception as e:
+            _log(f"d44 lock module load failed ({cand}): {e}")
+    return None
+
+
+_D44_LOCK = _load_d44_lock()
+
+
+def _d44_lock_dir() -> str:
+    if _D44_LOCK is not None:
+        return os.environ.get("D44_LOCK_DIR", _D44_LOCK.DEFAULT_LOCK_DIR)
+    return os.environ.get("D44_LOCK_DIR",
+                          "/home/morph/workspace/d44-browser-lock")
+
+
+def _d44_ensure_lock() -> tuple[bool, dict]:
+    """Acquire the D44 turn lock if not held (wait <=120 s). A held lock
+    idle for >30 min since the last driving call is released first.
+    Returns (ok, info); on failure info carries reason/holder."""
+    if _D44_LOCK is None:
+        return False, {"reason": "d44 lock module missing",
+                       "holder": None, "age_s": None, "stale": False}
+    if _PROC.get("lock_held"):
+        if time.time() - float(_PROC.get("lock_last_used") or 0) > D44_LOCK_IDLE_S:
+            _d44_release_lock()
+            _log("d44 lock idle-released (>30 min without a driving call)")
+        else:
+            return True, {"holder": "self"}
+    ok, info = _D44_LOCK.acquire("mcp", note="mcp-server",
+                                 lock_dir=_d44_lock_dir(),
+                                 wait_s=D44_LOCK_WAIT_S, poll_s=5)
+    if ok:
+        _PROC["lock_held"] = True
+        _PROC["lock_last_used"] = time.time()
+        _log(f"d44 lock acquired (takeover={bool(info.get('takeover'))})")
+    else:
+        _log(f"d44 lock refused: {info.get('holder')} "
+             f"(reason={info.get('reason')})")
+    return ok, info
+
+
+def _d44_release_lock() -> None:
+    """Release the D44 turn lock if this server holds it. The flag is
+    cleared even when the release itself fails (never leave it stuck
+    True); the failure is logged."""
+    if not _PROC.get("lock_held"):
+        return
+    _PROC["lock_held"] = False
+    if _D44_LOCK is None:
+        _log("d44 lock release failed: lock module missing")
+        return
+    ok, info = _D44_LOCK.release("mcp", lock_dir=_d44_lock_dir())
+    if ok:
+        _log("d44 lock released")
+    else:
+        _log(f"d44 lock release failed: {info.get('reason')}: "
+             f"{info.get('holder')}")
 
 
 def _keep_patterns() -> list[str]:
@@ -936,6 +1031,11 @@ def _sweep_orphans() -> list:
                 registry.setdefault(tid, pid)
             for tid in (rec.get("created_by_agent") or []):
                 registry.setdefault(tid, None)
+            # v1.3.6 (§5.3, defense-in-depth): the legacy shared managed
+            # tab is protected by _tidy_tabs — never let the sweep close
+            # it either, even if it somehow lands in the registry.
+            if state.get("managed"):
+                registry.pop(state["managed"], None)
             if not registry:
                 return closed
             pages = _list_pages()
@@ -1067,6 +1167,8 @@ _PROC = {
     "tabs_before": [],        # v1.3.3: tab ids present at snapshot
     "clicked": False,         # v1.3.3: this process clicked (may open tabs)
     "window_checked": False,  # v1.3.3: window-size enforce ran once
+    "lock_held": False,       # v1.3.6: this server holds the D44 turn lock
+    "lock_last_used": 0.0,    # v1.3.6: time.time() of last driving tool call
 }
 
 
@@ -1186,6 +1288,39 @@ def _decide_restore(current_url: str | None, last_agent_url: str | None,
     return restore_url
 
 
+def _reconcile_closed(closed_tids: set, url_by_tid: dict,
+                      after_ids: set, after_by_id: dict) -> tuple[list, list]:
+    """Pure (v1.3.6 §5.2): split close attempts into CDP-verified closed
+    (id no longer listed after) and still open (id still listed). The
+    claim `closed[]` is never trusted on its own anymore — only the
+    re-list decides."""
+    closed_verified = [url_by_tid.get(tid, tid) for tid in sorted(closed_tids)
+                       if tid not in after_ids]
+    still_open = [after_by_id[tid].get("url", tid)
+                  for tid in sorted(closed_tids) if tid in after_ids]
+    return closed_verified, still_open
+
+
+def _skip_reason(tid: str, url: str, before_ids: set, pats: list,
+                 visible_ids: set, live_other_ids: set,
+                 owner: str | None, my_pid: str, clicked: bool,
+                 blank_ids: set) -> str | None:
+    """Pure (v1.3.6 §5.5): why _restore_on_exit leaves a live tab open.
+    Mirrors _cleanup_candidates: None means the tab IS a close
+    candidate (not skipped)."""
+    if tid in before_ids:
+        return "before"
+    if any(p in (url or "") for p in pats):
+        return "keep-list"
+    if tid in visible_ids:
+        return "visible"
+    if tid in live_other_ids:
+        return "live-other"
+    if owner == my_pid and not clicked and tid not in blank_ids:
+        return "own-not-clicked"
+    return None
+
+
 def _restore_on_exit() -> dict:
     """End of this server process (stdin closed) or browser_done: close
     this process's OWN tab + tabs attributable to it that appeared
@@ -1200,10 +1335,14 @@ def _restore_on_exit() -> dict:
     page tab (closing it quits Chrome — clear-tabs.py, 2026-11-14).
     Every close is logged with URL+title. v1.3.5: re-lists tabs after
     closing and returns the CDP-verified remainder, so a false "done"
-    is impossible to report.
+    is impossible to report. v1.3.6: also returns closed_verified[] +
+    still_open[] (the close attempts reconciled against the re-list —
+    report closed_verified, never the bare closed[] claim) and logs one
+    line per live tab left open, with its skip reason (§5.5).
     Returns a summary dict; "restored" stays None for compat.
     """
-    out = {"restored": None, "closed": [], "skipped": None,
+    out = {"restored": None, "closed": [], "closed_verified": [],
+           "still_open": [], "skipped": None,
            "remaining": [], "remaining_count": 0}
     own = _PROC.get("own_tab")
     if not own and not _PROC.get("navigated"):
@@ -1227,7 +1366,28 @@ def _restore_on_exit() -> dict:
                 bool(_PROC.get("clicked")), blanks, visible)
             n_pages = len(pages)
             closed_tids = set()
-            for tid in sorted(cands):
+            url_by_tid = {tid: t.get("url", tid) for tid, t in live.items()}
+            # v1.3.6 (§5.5): one audit line per live tab this exit leaves
+            # open, with the reason — so a later "why did this tab
+            # survive browser_done?" has an answer in the log instead
+            # of a guess. (Candidates are logged by the close loop
+            # below when keep-list / last-tab spares them.)
+            live_other = {tid for pid, tid in (state.get("tabs") or {}).items()
+                          if pid != str(os.getpid()) and _pid_alive(pid)}
+            seen_map = state.get("seen") or {}
+            for tid in sorted(live):
+                if tid in cands:
+                    continue
+                t = live[tid]
+                reason = _skip_reason(
+                    tid, t.get("url", ""), before, pats, visible,
+                    live_other, seen_map.get(tid), str(os.getpid()),
+                    bool(_PROC.get("clicked")), blanks)
+                if reason:
+                    _log(f"exit skip tab {t.get('url', tid)!r} "
+                         f"(reason={reason})")
+            _ordered = sorted(cands)
+            for _i, tid in enumerate(_ordered):
                 t = live.get(tid)
                 if t is None:
                     continue
@@ -1236,13 +1396,25 @@ def _restore_on_exit() -> dict:
                     continue
                 if n_pages - len(out["closed"]) <= 1:
                     out["skipped"] = "last page tab spared"
-                    _log(f"exit close skipped (last page tab): {tid}")
+                    for rtid in _ordered[_i:]:
+                        rt = live.get(rtid)
+                        rurl = (rt or {}).get("url", rtid)
+                        if any(p in (rurl or "") for p in pats):
+                            _log(f"exit close skipped (keep-list): {rtid}")
+                        else:
+                            _log(f"exit close skipped (last page tab): {rtid}")
                     break
                 if _close_target(tid):
                     out["closed"].append(t.get("url", tid))
-                    closed_tids.add(tid)
                     _log(f"exit closed tab {t.get('url', tid)!r} "
                          f"title={t.get('title', '')[:60]!r}")
+                else:
+                    _log(f"exit close FAILED: {t.get('url', tid)!r}")
+                # v1.3.6 (§5.2): record EVERY close attempt, not just
+                # the ACKed ones — a failed attempt must be retried by
+                # the settle block below and must show up in still_open[]
+                # if the tab survives, or it vanishes from the audit.
+                closed_tids.add(tid)
             # v1.3.5 race fix: the /json/close ACK races Chrome actually
             # removing the tab from /json/list (a re-list right after
             # close still shows it — the Dec 3 agent run reported the X
@@ -1263,6 +1435,12 @@ def _restore_on_exit() -> dict:
             # record and became unattributed forever.
             after = _list_pages()
             live_after = {t.get("id") for t in after}
+            # v1.3.6 (§5.2): reconcile the close claims against the
+            # re-list — closed_verified[] is what is actually gone,
+            # still_open[] is what a close attempt failed to remove.
+            out["closed_verified"], out["still_open"] = _reconcile_closed(
+                closed_tids, url_by_tid, live_after,
+                {t.get("id"): t for t in after})
             tabs_map = state.get("tabs") or {}
             if tabs_map.get(str(os.getpid())) not in live_after:
                 tabs_map.pop(str(os.getpid()), None)
@@ -2749,14 +2927,22 @@ def tool_browser_done(args: dict) -> dict:
     process. v1.3.3: no restore navigation — the shared tab is gone;
     each session closes its own. v1.3.5: returns the CDP-verified
     remaining tab list — the agent must report `remaining`, never claim
-    closure it did not verify.
+    closure it did not verify. v1.3.6: also returns closed_verified[] +
+    still_open[] (close attempts reconciled against the CDP re-list),
+    and releases the D44 turn lock so the next driver can acquire
+    without waiting.
     """
     try:
         _tidy_tabs()
         out = _restore_on_exit()
+        # v1.3.6: releasing the D44 turn lock is part of "done" — the
+        # next driver must be able to acquire without waiting.
+        _d44_release_lock()
         _PROC["navigated"] = False  # done once; exit-time cleanup must not repeat
         _PROC["own_tab"] = None
         return _ok(restored=out.get("restored"), closed=out.get("closed", []),
+                   closed_verified=out.get("closed_verified", []),
+                   still_open=out.get("still_open", []),
                    skipped=out.get("skipped"),
                    remaining=out.get("remaining", []),
                    remaining_count=out.get("remaining_count", 0))
@@ -3587,6 +3773,19 @@ def _handle(msg: dict):
                 "isError": True,
             })
         _log(f"tools/call {name} {json.dumps(args)[:200]}")
+        # v1.3.6 (D44): one browser-driving session at a time. Every
+        # browser_* tool except the read-only browser_list_tabs must
+        # hold the D44 turn lock first (wait <=120 s, then refuse with
+        # 'browser busy' naming the holder). Fail-closed when the lock
+        # module is missing — never drive without a lock.
+        if name.startswith("browser_") and name != "browser_list_tabs":
+            ok, info = _d44_ensure_lock()
+            if not ok:
+                holder = info.get("holder") or "unknown holder"
+                return _result(msg_id, {"content": [{"type": "text", "text": json.dumps(
+                    _fail(f"browser busy: {info.get('reason')}: held by {holder} — retry in a later turn"),
+                    ensure_ascii=False)}], "isError": True})
+            _PROC["lock_last_used"] = time.time()
         try:
             out = fn(args)
             if out.get("ok", True):
@@ -3634,6 +3833,10 @@ def main() -> None:
             _restore_on_exit()
         except Exception as e:
             _log(f"exit cleanup failed: {e}")
+        # v1.3.6: server exit releases the D44 turn lock (a SIGKILLed
+        # server cannot — the next driver takes the orphan over via the
+        # stale rule, 5 min grace after holder death).
+        _d44_release_lock()
         _log("stdin closed, exiting")
 
 
