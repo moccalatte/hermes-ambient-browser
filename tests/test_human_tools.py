@@ -272,7 +272,7 @@ class HumanToolsTest(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         resp = self.mod._handle({"method": "initialize", "id": 1,
                                  "params": {"protocolVersion": "2024-11-05"}})
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "1.3.0")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "1.3.5")
         listed = self.mod._handle({"method": "tools/list", "id": 2})
         listed_names = [t["name"] for t in listed["result"]["tools"]]
         self.assertIn("browser_human_click", listed_names)
