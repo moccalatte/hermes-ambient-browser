@@ -263,7 +263,7 @@ class HumanToolsTest(unittest.TestCase):
         self.assertTrue(out["path"].endswith(".png"))
 
     def test_tools_list_has_new_tools_and_version(self):
-        self.assertEqual(self.mod.VERSION, "1.3.0")
+        self.assertEqual(self.mod.VERSION, "1.3.5")
         names = [t[0] for t in self.mod.TOOLS]
         for want in ("browser_point", "browser_screenshot",
                      "browser_human_click", "browser_human_scroll",
