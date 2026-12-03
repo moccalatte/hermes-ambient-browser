@@ -133,6 +133,35 @@ OWN tab at exit, so there is no shared tab left on a random URL. The
 snapshot is still taken: tabs_before is the baseline the exit diff-close
 compares against. _decide_restore is retained as a pure function + unit
 tests only, as the record of the old guard.)
+(v1.3.7, D44 B1c — fixes for battery findings F1/F2/F5, 2026-12-03:
+(a) F1: _tidy_tabs never closes a baseline tab (in this process's
+tabs_before, or the previous process's via the hygiene file) — a
+Chrome-restored chrome://newtab/ with owner None is protected
+baseline, not a dead-owner orphan or a spare blank (C7: tidy killed
+the baseline newtab mid-turn, so the agent's tab became the last page
+tab and survived browser_done); the tidy close line now also logs the
+real trigger ("dead-owner" vs "spare-blank" — C7's kill was logged
+under the wrong cause). (b) F2: browser_done is idempotent-HONEST —
+every explicit call reports remaining/remaining_count from a fresh
+CDP /json/list, including retries after a last-tab spare (C7: done #2
+and #3 returned a false remaining_count=0 because _restore_on_exit
+short-circuited on the reset state without listing CDP); the close
+loop still runs at most once per process (stdin-close exit cleanup
+never repeats a close). (c) F5: _managed_tab logs when its own tab
+vanishes from /json/list with no close logged anywhere (C7: tab
+5428B342), and the settle-retry close in _restore_on_exit — the one
+/json/close with no log line — now logs attempt + outcome, so every
+tab close this server performs is auditable.)
+(v1.3.7, D44 B1c2 — follow-up F6, 2026-12-03: (d) F6: _restore_on_exit
+closes CONTENT candidates first, blank/newtab LAST. The last-tab
+guard then spares a blank, not a content tab: a post-snapshot spare
+blank (created by a teardown after the frozen snapshot, so it is not
+baseline for that server) no longer closes before the agent's tab
+and leaves the agent's tab as the spared last tab (live turn
+09:17:22Z: spare 8AB1B89F closed, agent tab 937C566E spared). Only
+the close ORDER changed — the close set, the guard, and the P1 leak
+semantics (a blank still closes while >1 page tab remains) are
+unchanged. VERSION stays 1.3.7: this amends the undeployed 1.3.7.)
 (v1.3.6: D44 turn lock enforced in this server — every browser-driving
 tools/call acquires the D44 file lock first (browser_list_tabs is
 read-only and ungated); browser_done releases it, as does server exit
@@ -213,7 +242,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.6"
+VERSION = "1.3.7"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -952,6 +981,18 @@ def _managed_tab() -> dict:
         for t in pages:
             if t.get("id") == own:
                 return t
+        # v1.3.7 (D44 F5): the own tab vanished from /json/list with no
+        # close logged anywhere (C7: 5428B342, created 08:49:05, gone
+        # by 08:50:31, one log line total). _managed_tab used to
+        # silently abandon the id and create a replacement, so the
+        # disappearance was invisible in the audit trail. Log the
+        # abandonment — after this, a tab that disappears with no MCP
+        # log line at all was provably closed outside this server
+        # (no MCP close path can do that: every _close_target call
+        # site logs, except the settle retry below, which only
+        # re-closes a tab already logged as "exit closed" / FAILED).
+        _log(f"own tab {own} gone from /json/list (no close logged; "
+             f"treating as closed outside this server)")
         _PROC["own_tab"] = None
     with _state_lock():
         state = _load_state()
@@ -963,6 +1004,13 @@ def _managed_tab() -> dict:
         if tid and tid in by_id:
             _PROC["own_tab"] = tid
             return by_id[tid]
+        if tid and tid != own:
+            # v1.3.7 (F5): same abandonment, reached when _PROC had no
+            # own tab (e.g. browser_done reset it) but STATE still
+            # recorded one that is gone from /json/list. (When
+            # tid == own the branch above already logged it.)
+            _log(f"own tab {tid} from STATE gone from /json/list "
+                 f"(no close logged; creating replacement)")
         tab = _new_tab("about:blank")
         tid = tab.get("id")
         tabs[pid] = tid
@@ -1107,6 +1155,22 @@ def _tidy_tabs() -> int:
                 owner_of[tid] = pid
             for tid, pid in seen.items():
                 owner_of.setdefault(tid, pid)
+            # v1.3.7 (D44 F1): baseline tabs are NEVER tidy's to close.
+            # A tab present at this process's snapshot — or at the
+            # previous process's snapshot, via the hygiene file — is
+            # Dre's / pre-existing by definition, even when it has no
+            # owner record (a Chrome-restored chrome://newtab/ has
+            # owner None) and even when it looks like a spare blank.
+            # C7: tidy closed the baseline newtab mid-turn because the
+            # spare-blank rule counted the just-created own tab as a
+            # second blank; the agent's tab then became the last page
+            # tab and survived browser_done. Same rule _restore_on_exit
+            # already applies: before_ids never close.
+            before_ids = set(_PROC.get("tabs_before") or [])
+            if not before_ids:
+                rec0 = _load_hygiene()
+                before_ids = {t.get("id")
+                              for t in rec0.get("tabs_before") or []}
             closed = 0
             blanks = [t for t in pages if t.get("url") in ("about:blank", "chrome://newtab/")]
             for tid, t in list(live.items()):
@@ -1114,6 +1178,8 @@ def _tidy_tabs() -> int:
                 if tid == own or tid == legacy_managed:
                     continue
                 if any(p in url for p in pats):
+                    continue
+                if tid in before_ids:
                     continue
                 owner = owner_of.get(tid)
                 is_dead_owner = (owner is not None and owner != my_pid
@@ -1125,7 +1191,13 @@ def _tidy_tabs() -> int:
                         break
                     if _close_target(tid):
                         closed += 1
-                        _log(f"tidy closed dead-owner tab {url!r} "
+                        # v1.3.7 (F1 audit): the old line always said
+                        # "dead-owner" even when the spare-blank rule
+                        # fired (owner None) — the C7 kill was logged
+                        # under the wrong cause. Log the real trigger.
+                        reason = ("dead-owner" if is_dead_owner
+                                  else "spare-blank")
+                        _log(f"tidy closed {reason} tab {url!r} "
                              f"(owner pid {owner})")
                         live.pop(tid, None)
             # Prune dead records: drop tabs/seen/created entries whose tab
@@ -1335,7 +1407,10 @@ def _restore_on_exit() -> dict:
     page tab (closing it quits Chrome — clear-tabs.py, 2026-11-14).
     Every close is logged with URL+title. v1.3.5: re-lists tabs after
     closing and returns the CDP-verified remainder, so a false "done"
-    is impossible to report. v1.3.6: also returns closed_verified[] +
+    is impossible to report. v1.3.7 (D44 F6): the close loop runs
+    CONTENT candidates first, blank/newtab last, so the last-tab
+    guard spares a blank, never a content tab — only the order
+    changed, not the close set or the guard. v1.3.6: also returns closed_verified[] +
     still_open[] (the close attempts reconciled against the re-list —
     report closed_verified, never the bare closed[] claim) and logs one
     line per live tab left open, with its skip reason (§5.5).
@@ -1346,6 +1421,23 @@ def _restore_on_exit() -> dict:
            "remaining": [], "remaining_count": 0}
     own = _PROC.get("own_tab")
     if not own and not _PROC.get("navigated"):
+        # v1.3.7 (D44 F2): NEVER report a census this process did not
+        # take. The old code returned remaining_count=0 here without
+        # listing CDP — after done #1 reset own_tab/navigated, retry
+        # done #2/#3 returned a false 0 while the spared tab was still
+        # open (C7), and the agent believed it. An explicit browser_done
+        # is idempotent about CLOSING (no close is repeated here) but
+        # always honest about the census: fresh /json/list, every time.
+        # The stdin-close path also flows through here; it only gains a
+        # read, never a repeated close.
+        try:
+            after = _list_pages()
+            out["remaining"] = [t.get("url", t.get("id")) for t in after]
+            out["remaining_count"] = len(after)
+            out["skipped"] = "already done"
+        except Exception as e:
+            _log(f"restore_on_exit census failed: {e}")
+            out["skipped"] = "already done (census failed)"
         return out
     try:
         with _state_lock():
@@ -1386,7 +1478,20 @@ def _restore_on_exit() -> dict:
                 if reason:
                     _log(f"exit skip tab {t.get('url', tid)!r} "
                          f"(reason={reason})")
-            _ordered = sorted(cands)
+            # v1.3.7 (D44 F6): close CONTENT tabs first, blank/newtab
+            # LAST. The loop below stops at the last page tab ("last
+            # page tab spared") — with plain by-tid order a
+            # post-snapshot spare blank (tid 8AB1B89F, created after
+            # the frozen snapshot) closed BEFORE the agent's content
+            # tab (937C566E), so the CONTENT tab was the one spared
+            # (live turn 09:17:22Z). Content-first order makes the
+            # guard spare a blank instead: the content tab still
+            # closes and the blank survives as the last tab. ONLY the
+            # order changes — the close set, the last-tab guard, and
+            # the P1 leak semantics (a blank still closes while >1
+            # page tab remains) are unchanged.
+            _ordered = sorted(
+                cands, key=lambda tid: (1 if tid in blanks else 0, tid))
             for _i, tid in enumerate(_ordered):
                 t = live.get(tid)
                 if t is None:
@@ -1427,7 +1532,18 @@ def _restore_on_exit() -> dict:
                 settled_ids = {t.get("id") for t in _list_pages()}
                 if closed_tids & settled_ids:
                     for tid in sorted(closed_tids & settled_ids):
-                        _close_target(tid)
+                        # v1.3.7 (F5): the retry close used to be the
+                        # one /json/close in this file with no log line
+                        # at all — log the attempt and its outcome, so
+                        # every tab close this server performs is
+                        # auditable. (A retry only ever re-closes a tab
+                        # already logged as "exit closed" / FAILED, so
+                        # it can never be the silent first closer of a
+                        # tab — that is the F5 audit result.)
+                        ok = _close_target(tid)
+                        _log(f"exit close retry "
+                             f"{url_by_tid.get(tid, tid)!r}: "
+                             f"{'closed' if ok else 'FAILED'}")
                     time.sleep(1.0)
             # Drop this process's record ONLY if its tab is actually
             # gone — v1.3.5: the old code popped unconditionally, so a
@@ -2930,7 +3046,13 @@ def tool_browser_done(args: dict) -> dict:
     closure it did not verify. v1.3.6: also returns closed_verified[] +
     still_open[] (close attempts reconciled against the CDP re-list),
     and releases the D44 turn lock so the next driver can acquire
-    without waiting.
+    without waiting. v1.3.7 (D44 F2): a repeat call after a last-tab
+    spare is idempotent-HONEST — it closes nothing twice, but it still
+    reports remaining/remaining_count from a fresh CDP list (a spared
+    tab is reported as remaining_count=1, never as 0). v1.3.7 (D44 F6):
+    the close loop runs content candidates first, blank/newtab last,
+    so when the last-tab guard fires the spared tab is a blank, not
+    the agent's content tab.
     """
     try:
         _tidy_tabs()

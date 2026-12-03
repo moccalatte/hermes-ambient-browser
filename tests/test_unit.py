@@ -134,7 +134,7 @@ check("unknown tool call is an error, not a crash",
       m._handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                  "params": {"name": "browser_nope", "arguments": {}}}
                 )["result"]["isError"] is True)
-check("server version is 1.3.6", m.VERSION == "1.3.6")
+check("server version is 1.3.7", m.VERSION == "1.3.7")
 
 # ------------------------------------------------------- scroll_to_end
 # Scripted metrics: (scrollHeight, articles, body_chars, scrollY, vh).
