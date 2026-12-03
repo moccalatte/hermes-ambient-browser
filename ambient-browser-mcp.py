@@ -192,7 +192,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -1586,6 +1586,20 @@ _FB_GROUP_JS = """(() => {
     } catch (e) {}
   }
   return {rows: rows};
+})()"""
+
+# v1.3.4 (D43, Shopee training camp, Builder 3 — rebase dari v1.3.3 B4) —
+# STUB, diisi setelah probe DOM live (selektor kartu produk shopee.co.id
+# TIDAK ditebak). Harvester kartu produk Shopee dari DOM yang sudah
+# tampil: tiap item {name, price_rp (angka, dari teks "Rp..."),
+# price_text, sold (angka, dari "Terjual ..."), rating (bintang),
+# reviews (jumlah ulasan), shop, shop_badge (Shopee Mall / Star+ /
+# Star Seller bila tampil), url (kanonik produk), image_url}.
+# Dipanggil harvest() di tool_browser_safe_collect hanya bila host
+# shopee.co.id; hasilnya di-merge ke item safe-collect (provenance
+# live-dom + page_url + collected_at ikut seperti biasa).
+_SHOPEE_JS = """(() => {
+  return {items: []};
 })()"""
 
 # JS for browser_locate: find by selector, else by visible text /
@@ -3080,6 +3094,45 @@ def tool_browser_safe_collect(args: dict) -> dict:
                             item["group_slug"] = row["group_slug"]
                 except Exception:
                     pass
+            # v1.3.4 (D43, Shopee): merge product-card harvest from
+            # _SHOPEE_JS. The generic pass finds nothing on Shopee
+            # (no <article>, no post links), so Shopee items come
+            # only from this pass — each carries the product fields
+            # (name/price/sold/rating/reviews/shop/url) plus the
+            # usual live-dom provenance. Keyed by canonical product
+            # URL so scroll rounds dedupe like everything else.
+            if "shopee.co.id" in url:
+                try:
+                    sp = _cdp_eval(ws_url, _SHOPEE_JS, timeout=10.0) or {}
+                    for r in sp.get("items") or []:
+                        u = (r.get("url") or "").split("?")[0]
+                        key = u or (r.get("name") or "")[:120]
+                        if not key or key in seen:
+                            continue
+                        seen[key] = {
+                            "author": (r.get("shop") or "")[:80],
+                            "author_name": (r.get("shop") or "")[:80],
+                            "text": (r.get("name") or "")[:1000],
+                            "time": "",
+                            "url": u,
+                            "main": False,
+                            "promoted": bool(r.get("promoted")),
+                            "platform": "shopee",
+                            "price_rp": r.get("price_rp") or 0,
+                            "price_text": r.get("price_text") or "",
+                            "sold": r.get("sold") or 0,
+                            "rating": r.get("rating") or 0,
+                            "reviews": r.get("reviews") or 0,
+                            "shop_badge": r.get("shop_badge") or "",
+                            "image_url": r.get("image_url") or "",
+                            "provenance": "live-dom",
+                            "page_url": url,
+                            "collected_at": collected_at,
+                        }
+                        order.append(key)
+                        new += 1
+                except Exception:
+                    pass
             return new
 
         if force_expand:
@@ -3197,7 +3250,7 @@ TOOLS = [
             "force_expand": {"type": "boolean", "description": "ONLY when safe mode is off: click the page's 'show more' buttons (refused when safe mode is on)"},
         },
         "required": [],
-    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in your own tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. On Facebook each item also carries author_name (the PERSON who posted), group_name / group_slug when it is a group post (empty otherwise — never guessed). Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, author_name, group_name, group_slug, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
+    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in your own tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. On Facebook each item also carries author_name (the PERSON who posted), group_name / group_slug when it is a group post (empty otherwise — never guessed). On Shopee (v1.3.4, D43) each item is a product card: text = product name, author/author_name = shop name, price_rp/price_text, sold, rating, reviews, shop_badge, url = canonical product URL, image_url. Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, author_name, group_name, group_slug, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
     ("browser_safe_mode", tool_browser_safe_mode, {
         "type": "object",
         "properties": {
