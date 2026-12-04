@@ -177,7 +177,8 @@ class TestTidyPrune135(unittest.TestCase):
                                side_effect=lambda s: saved.update(s)), \
              mock.patch.object(m, "_state_lock"), \
              mock.patch.object(m, "_keep_patterns", return_value=[]), \
-             mock.patch.object(m, "_close_target", return_value=True):
+             mock.patch.object(m, "_close_target", return_value=True), \
+             mock.patch.object(m, "_target_openers", return_value=None):
             m._PROC["own_tab"] = None
             m._PROC["snapshot_taken"] = False
             m._PROC["clicked"] = False

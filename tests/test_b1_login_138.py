@@ -155,7 +155,7 @@ check("wall gate: unverified + captcha text still reports captcha",
 names = [t[0] for t in m.TOOLS]
 check("TOOLS exposes browser_login_status",
       "browser_login_status" in names)
-check("VERSION is 1.3.9", m.VERSION == "1.3.9")
+check("VERSION is 1.4.0", m.VERSION == "1.4.0")
 check("legacy _detect_wall unchanged (login page still classifies)",
       m._detect_wall("Log in to X", "Log in to X to see more", 0)[0]
       == "login")

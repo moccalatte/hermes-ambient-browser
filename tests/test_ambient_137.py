@@ -74,6 +74,7 @@ def _tidy(pages, proc, state, hygiene=None, close_map=None):
          mock.patch.object(m, "_state_lock"), \
          mock.patch.object(m, "_keep_patterns", return_value=[]), \
          mock.patch.object(m, "_close_target", side_effect=fake_close), \
+         mock.patch.object(m, "_target_openers", return_value=None), \
          mock.patch.object(m, "_load_hygiene",
                            return_value=(hygiene or {})), \
          mock.patch.object(m, "_log", side_effect=logs.append):
@@ -294,6 +295,7 @@ class TestSettleRetryLogged137(ProcGuard):
              mock.patch.object(m, "_visible_tab_ids", return_value=set()), \
              mock.patch.object(m, "_close_target",
                                side_effect=lambda tid: closes.append(tid) or True), \
+             mock.patch.object(m, "_target_openers", return_value=None), \
              mock.patch.object(m, "_load_hygiene",
                                return_value={"tabs_before": [{"id": "t-base"}]}), \
              mock.patch.object(m, "_save_hygiene"), \

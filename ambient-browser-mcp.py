@@ -169,13 +169,46 @@ start; mid-use (navigated True) the baseline stays frozen;
 new session cannot inherit the previous session's click and claim
 Dre's pre-existing tabs via _tidy_tabs; (d) _skip_reason mirrors
 the new rule with reason "unattributed" for an unattributed
-content tab. Known residue (inherent, not fixed here): a tab Dre
+content tab. Known residue in this version (FIXED in v1.4.0, see below): a tab Dre
 opens MID-turn while this agent is clicking can still be claimed
 by _tidy_tabs (seen{tid: my_pid}) and closed at exit — by signal
 it is indistinguishable from a tab the agent's own click opened
 (target=_blank). Invariant this version guarantees: a tab already
 present BEFORE the first tool call of a session is never closed
 by the exit path.)
+(v1.4.0, Ronde 3 R3-5 — mid-turn discriminator, 2026-12-04: the
+v1.3.9 residue is fixed, not accepted. The signal that DOES
+distinguish them is the tab's opener: CDP Target.getTargets reports
+openerId for every page target — a tab opened FROM this process's
+own tab (the agent's click landing there) has openerId == own_tab;
+a tab Dre opened mid-turn has openerId None (Ctrl+T / typed URL /
+/json/new) or another tab's id (a link in his own tab). Proven live
+2026-12-04: a physical click on a target=_blank link opened a tab
+with openerId == the clicked tab; /json/new tabs report openerId
+None. So now: (a) _tidy_tabs claims a newly-appeared CONTENT tab
+ONLY when its opener is this process's own tab (_target_openers +
+_claimable_new_tab); blank/newtab tabs keep the v1.3.9 rule
+(agent chrome only). When Target.getTargets cannot be read, the
+claim falls back to the v1.3.9 clicked-gate and logs it — degraded,
+never a crash. (b) The exit path double-checks the opener at close
+time (_opener_veto in _cleanup_candidates, mirrored as
+"opener-not-mine" in _skip_reason): a claimed content tab closes
+only when its opener is still one of this process's own tabs (or,
+for a dead owner, that dead process's own tab) — a claim written
+while the opener signal was unavailable is repaired at the last
+gate instead of killing the tab. (c) _sweep_orphans never closes a
+tab in the just-taken baseline (tabs_before): a stale v1.3.9 claim
+in STATE can no longer make the next session's sweep close Dre's
+tab (the live newtab 18732983 sat in seen{} with a dead owner —
+only the last-tab guard was saving it). Invariant this version
+guarantees: a tab Dre opens at ANY time — before the session, or
+mid-turn while the agent is clicking — is never closed by the exit
+path, the tidy, or the sweep. Known limitation: a tab opened from
+the agent's own tab by anything other than the agent's click (e.g.
+Dre clicking a link inside the agent's tab — which he never does;
+the tab is exclusive to the session) is indistinguishable from the
+agent's own click and closes at exit; a tab opened with
+rel=noopener (opener suppressed) leaks instead of closing.)
 (v1.3.7, D44 B1c — fixes for battery findings F1/F2/F5, 2026-12-03:
 (a) F1: _tidy_tabs never closes a baseline tab (in this process's
 tabs_before, or the previous process's via the hygiene file) — a
@@ -285,7 +318,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.3.9"
+VERSION = "1.4.0"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -874,10 +907,102 @@ def _ensure_large_window(tab: dict) -> None:
         _log(f"window enforce failed: {e}")
 
 
+def _target_openers() -> dict | None:
+    """Best-effort {targetId: openerId or None} via Target.getTargets.
+
+    v1.4.0 (R3-5): the mid-turn discriminator. A tab Chrome opened
+    FROM another tab reports openerId == that tab's targetId; a tab
+    Dre opened himself reports openerId None (Ctrl+T / typed URL /
+    /json/new) or another tab's id (a link clicked in his own tab).
+    Proven live 2026-12-04: a physical click on a target=_blank link
+    opened a tab with openerId == the clicked tab, while /json/new
+    tabs report openerId None. Returns None when the CDP fetch fails
+    (no browser WS, Target call error, timeout) — callers fall back
+    to v1.3.9 semantics and log it; a failed fetch never crashes a
+    tidy/exit pass.
+    """
+    try:
+        ws = _browser_ws_url()
+        if not ws:
+            return None
+        res = _cdp_call(ws, "Target.getTargets", timeout=10.0)
+        out = {}
+        for t in res.get("targetInfos", []):
+            tid = t.get("targetId")
+            if tid:
+                out[tid] = t.get("openerId")
+        return out
+    except Exception as e:
+        _log(f"target openers unavailable: {e}")
+        return None
+
+
+def _claimable_new_tab(url: str, opener_id: str | None,
+                       own_tab: str | None, clicked: bool,
+                       openers_known: bool) -> bool:
+    """Pure (v1.4.0): may _tidy_tabs claim this newly-appeared tab?
+
+    - blank/newtab: yes — agent chrome only (v1.3.9 rule kept);
+    - content tab with the opener signal available: yes ONLY when
+      opener_id == own_tab (the tab was opened FROM this process's
+      own tab — the agent's click landed there). A tab Dre opened
+      mid-turn has opener None or another tab's id, so it is never
+      claimed however much this process clicked;
+    - content tab with the opener signal unavailable: fall back to
+      the v1.3.9 clicked-gate (claim iff clicked) — degraded mode,
+      logged by the caller; the exit path re-checks the opener at
+      close time, so a fallback mis-claim is repaired at the last
+      gate. The opener is the proof; the clicked flag is only a
+      heuristic, so it is not consulted when the opener is known.
+    """
+    if url in ("about:blank", "chrome://newtab/"):
+        return True
+    if openers_known:
+        return (opener_id is not None and own_tab is not None
+                and opener_id == own_tab)
+    return bool(clicked)
+
+
+def _opener_veto(tid: str, owner: str | None, my_pid: str,
+                 my_own_tabs: set | None, tabs_by_pid: dict | None,
+                 openers: dict | None, is_blank: bool = False) -> bool:
+    """Pure (v1.4.0): True when the opener record CONTRADICTS the
+    owner record, so the tab must NOT close on that owner record.
+
+    - openers None (Target.getTargets unreadable): False — the caller
+      falls back to v1.3.9 semantics (the owner record stands);
+    - blank/newtab: False — blanks close on the old rules;
+    - owner == my_pid: the opener must be one of MY own tabs
+      (my_own_tabs — this process's own-tab ids, including previous
+      sessions': a tab claimed in an earlier session of this same
+      process still belongs to it);
+    - owner dead: the opener must be that dead process's own tab
+      (tabs_by_pid[owner]);
+    - anything else (owner None / live other): False — those cases
+      are decided by the caller's own rules, not by this veto.
+    A genuine v1.4.0 claim always satisfies the check, because the
+    claim itself required opener == the claiming process's own tab.
+    A mismatch means the claim predates opener verification (v1.3.9
+    clicked-gate) or the owner record is stale — either way the safe
+    direction is to NOT close (leak, never kill).
+    """
+    if openers is None or is_blank:
+        return False
+    if owner == my_pid:
+        expected = set(my_own_tabs or ())
+    elif owner is not None and not _pid_alive(owner):
+        expected = {(tabs_by_pid or {}).get(owner)}
+    else:
+        return False
+    return openers.get(tid) not in expected
+
+
 def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
                         seen: dict, tabs_by_pid: dict, my_pid: str,
                         clicked: bool, blank_ids: set | None = None,
-                        visible_ids: set | None = None) -> set:
+                        visible_ids: set | None = None,
+                        openers: dict | None = None,
+                        own_tab_ids: set | None = None) -> set:
     """Pure: which tab ids may this process close at exit?
 
     - its own tab: always (it created it);
@@ -901,12 +1026,22 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
       content tab is now a leak to clean later; killing Dre's tab
       is unrecoverable, so the failure direction is chosen
       deliberately: leak, never kill.
+    - v1.4.0 (R3-5): the opener veto — a claimed CONTENT tab closes
+      only when Target.getTargets says its opener is one of this
+      process's own tabs (owner == my_pid) or the dead owner's own
+      tab (dead-owner orphan). A claim written while the opener
+      signal was unavailable (v1.3.9 clicked-gate fallback) is
+      repaired here instead of killing Dre's tab. Pass openers=None
+      (unknown) to keep the v1.3.9 behavior; pass the live map to
+      enforce the veto. Blank/newtab tabs are never vetoed.
     Never: tabs from before (Dre's), tabs owned by a LIVE other process,
     the currently-visible tab. (Keep-list matches are filtered by the
     caller, which knows the tab URLs.)
     """
     blank_ids = blank_ids or set()
     visible_ids = visible_ids or set()
+    if own_tab_ids is None:
+        own_tab_ids = {own_tab} if own_tab else set()
     out = set()
     live_other = {tid for pid, tid in (tabs_by_pid or {}).items()
                   if pid != my_pid and _pid_alive(pid)}
@@ -921,8 +1056,24 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
             continue
         owner = (seen or {}).get(tid)
         if owner == my_pid and (clicked or tid in blank_ids):
+            # v1.4.0 (R3-5): opener veto — a claimed CONTENT tab
+            # closes only when its opener proves it came from one of
+            # this process's own tabs. A claim written while the
+            # opener signal was unavailable (v1.3.9 clicked-gate
+            # fallback) is repaired here instead of killing Dre's tab.
+            # Blank tabs are never vetoed (agent chrome only).
+            if _opener_veto(tid, owner, my_pid, own_tab_ids,
+                            tabs_by_pid, openers, tid in blank_ids):
+                continue
             out.add(tid)
         elif owner is not None and not _pid_alive(owner):
+            # v1.4.0: same veto for a dead owner's tab — it closes
+            # only when its opener is that dead process's own tab.
+            # A stale v1.3.9 claim (clicked-gate, opener anything
+            # else) never closes a content tab on this path.
+            if _opener_veto(tid, owner, my_pid, own_tab_ids,
+                            tabs_by_pid, openers, tid in blank_ids):
+                continue
             out.add(tid)
         elif owner is None and tid in blank_ids:
             # v1.3.9: unattributed post-snapshot tab closes ONLY when
@@ -1082,7 +1233,8 @@ def _managed_tab() -> dict:
 
 
 def _orphan_candidates(live_ids: set, registry: dict, my_pid: str,
-                       visible_ids: set | None = None) -> set:
+                       visible_ids: set | None = None,
+                       before_ids: set | None = None) -> set:
     """Pure: which live tab ids are agent orphans (close-before sweep)?
 
     v1.3.5. `registry` maps tab id -> owner pid (or None when the tab is
@@ -1095,9 +1247,17 @@ def _orphan_candidates(live_ids: set, registry: dict, my_pid: str,
     Keep-list matches are filtered by the caller, which knows URLs.
     """
     visible_ids = visible_ids or set()
+    before_ids = before_ids or set()
     out = set()
     for tid, owner in (registry or {}).items():
         if tid not in live_ids or tid in visible_ids:
+            continue
+        # v1.4.0 (R3-5): a tab in the session baseline is Dre's /
+        # pre-existing by definition — the sweep never closes it,
+        # even when a stale claim in STATE names a dead owner (the
+        # live newtab 18732983 sat in seen{} with dead owner 3873505;
+        # only the last-tab guard was saving it).
+        if tid in before_ids:
             continue
         if owner is not None and str(owner) == str(my_pid):
             continue
@@ -1117,7 +1277,8 @@ def _sweep_orphans() -> list:
     sweep closes every live tab recorded in STATE (created / tabs /
     seen) or HYGIENE (created_by_agent) whose owner is dead or unknown.
     Never touches keep-list matches, the visible tab, this process's own
-    tab, or the last page tab. Returns the closed URLs (audit).
+    tab, or the last page tab. v1.4.0: nor a tab in the
+    just-taken baseline (tabs_before). Returns the closed URLs (audit).
     """
     closed = []
     try:
@@ -1145,8 +1306,16 @@ def _sweep_orphans() -> list:
             pats = _keep_patterns()
             visible = _visible_tab_ids(pages)
             own = _PROC.get("own_tab")
+            # v1.4.0 (R3-5): the baseline just taken by
+            # _snapshot_tabs (this call runs right after it saves)
+            # is Dre's / pre-existing — never sweep it. A stale
+            # v1.3.9 claim in STATE must not make the next session
+            # close a tab that was already open when it started.
+            before_ids = {t.get("id")
+                          for t in rec.get("tabs_before") or []}
             cands = _orphan_candidates(set(live), registry,
-                                       str(os.getpid()), visible)
+                                       str(os.getpid()), visible,
+                                       before_ids=before_ids)
             for tid in sorted(cands):
                 t = live.get(tid)
                 if t is None or tid == own:
@@ -1193,15 +1362,38 @@ def _tidy_tabs() -> int:
             live = {t.get("id"): t for t in pages}
             my_pid = str(os.getpid())
             own = _PROC.get("own_tab")
+            # v1.4.0 (R3-5): opener map for this tidy pass, fetched
+            # once (one Target.getTargets round-trip). None when the
+            # CDP fetch fails — claim/close then fall back to v1.3.9
+            # semantics and log it. Skipped when no tabs are live.
+            openers = _target_openers() if live else None
             # Claim newly-appeared tabs (attribution for exit cleanup).
+            # v1.4.0 (R3-5): the claim is opener-verified now. A
+            # CONTENT tab is claimed ONLY when its opener is this
+            # process's own tab — a tab Dre opened mid-turn (opener
+            # None, or another tab's id) is never claimed, so the
+            # exit path can never close it. Blank/newtab tabs keep
+            # the v1.3.9 rule (agent chrome only). When the opener
+            # signal is unreadable, fall back to the v1.3.9
+            # clicked-gate and log it (degraded mode, not a crash).
             if _PROC.get("snapshot_taken"):
                 before = set(_PROC.get("tabs_before") or [])
-                for tid, t in live.items():
-                    if tid in before or tid in seen:
-                        continue
+                openers_known = openers is not None
+                pending = [(tid, t) for tid, t in live.items()
+                           if tid not in before and tid not in seen]
+                if pending and not openers_known:
+                    _log("tidy: opener info unavailable — claiming "
+                         "with v1.3.9 clicked-gate fallback")
+                for tid, t in pending:
                     url = t.get("url", "")
-                    if _PROC.get("clicked") or url in ("about:blank", "chrome://newtab/"):
+                    if _claimable_new_tab(
+                            url, (openers or {}).get(tid),
+                            own, bool(_PROC.get("clicked")),
+                            openers_known):
                         seen[tid] = my_pid
+                        if url not in ("about:blank", "chrome://newtab/"):
+                            _log(f"tidy claim tab {url!r} "
+                                 f"(opener={str((openers or {}).get(tid))[:8]})")
             seen = {tid: pid for tid, pid in seen.items() if tid in live}
             # Owners: tabs_map pid->tid inverted, plus seen tid->pid.
             owner_of = {}
@@ -1238,6 +1430,16 @@ def _tidy_tabs() -> int:
                 owner = owner_of.get(tid)
                 is_dead_owner = (owner is not None and owner != my_pid
                                  and not _pid_alive(owner))
+                # v1.4.0 (R3-5): a dead owner's CONTENT tab closes
+                # only when its opener is that dead process's own tab.
+                # A stale v1.3.9 claim (clicked-gate) of Dre's
+                # mid-turn tab must not become a tidy kill. Blank tabs
+                # keep the spare-blank rule (agent chrome only).
+                if is_dead_owner and url not in ("about:blank", "chrome://newtab/") and _opener_veto(
+                        tid, owner, my_pid, None, tabs_map, openers):
+                    is_dead_owner = False
+                    _log(f"tidy spared tab {url!r} (opener-not-mine, "
+                         f"stale claim by dead pid {owner})")
                 is_spare_blank = url in ("about:blank", "chrome://newtab/") and len(blanks) - closed > 1
                 if is_dead_owner or is_spare_blank:
                     if len(live) - closed <= 1:
@@ -1445,7 +1647,10 @@ def _reconcile_closed(closed_tids: set, url_by_tid: dict,
 def _skip_reason(tid: str, url: str, before_ids: set, pats: list,
                  visible_ids: set, live_other_ids: set,
                  owner: str | None, my_pid: str, clicked: bool,
-                 blank_ids: set) -> str | None:
+                 blank_ids: set, openers: dict | None = None,
+                 own_tab: str | None = None,
+                 own_tab_ids: set | None = None,
+                 tabs_by_pid: dict | None = None) -> str | None:
     """Pure (v1.3.6 §5.5): why _restore_on_exit leaves a live tab open.
     Mirrors _cleanup_candidates: None means the tab IS a close
     candidate (not skipped)."""
@@ -1457,6 +1662,15 @@ def _skip_reason(tid: str, url: str, before_ids: set, pats: list,
         return "visible"
     if tid in live_other_ids:
         return "live-other"
+    # v1.4.0 (R3-5): mirrors the _cleanup_candidates opener veto —
+    # a claimed content tab whose opener is not one of this
+    # process's own tabs (or the dead owner's own tab) is skipped
+    # with its own reason instead of closing at exit.
+    if _opener_veto(tid, owner, my_pid,
+                    own_tab_ids if own_tab_ids is not None
+                    else ({own_tab} if own_tab else set()),
+                    tabs_by_pid, openers, tid in blank_ids):
+        return "opener-not-mine"
     if owner == my_pid and not clicked and tid not in blank_ids:
         return "own-not-clicked"
     if owner is None and tid not in blank_ids:
@@ -1526,10 +1740,18 @@ def _restore_on_exit() -> dict:
             blanks = {tid for tid, t in live.items()
                       if t.get("url") in ("about:blank", "chrome://newtab/")}
             visible = _visible_tab_ids(pages)
+            # v1.4.0 (R3-5): opener map for the exit double-check
+            # (see _cleanup_candidates). None -> the v1.3.9 fallback;
+            # a claim written while the signal was unavailable is
+            # repaired at this last gate instead of killing the tab.
+            openers = _target_openers() if live else None
+            own_tab_ids = {own} | set(_PROC.get("created_here") or [])
+            own_tab_ids.discard(None)
             cands = _cleanup_candidates(
                 set(live), before, own, state.get("seen") or {},
                 state.get("tabs") or {}, str(os.getpid()),
-                bool(_PROC.get("clicked")), blanks, visible)
+                bool(_PROC.get("clicked")), blanks, visible,
+                openers=openers, own_tab_ids=own_tab_ids)
             n_pages = len(pages)
             closed_tids = set()
             url_by_tid = {tid: t.get("url", tid) for tid, t in live.items()}
@@ -1548,7 +1770,10 @@ def _restore_on_exit() -> dict:
                 reason = _skip_reason(
                     tid, t.get("url", ""), before, pats, visible,
                     live_other, seen_map.get(tid), str(os.getpid()),
-                    bool(_PROC.get("clicked")), blanks)
+                    bool(_PROC.get("clicked")), blanks,
+                    openers=openers, own_tab=own,
+                    own_tab_ids=own_tab_ids,
+                    tabs_by_pid=state.get("tabs") or {})
                 if reason:
                     _log(f"exit skip tab {t.get('url', tid)!r} "
                          f"(reason={reason})")

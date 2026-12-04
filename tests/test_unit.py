@@ -134,7 +134,7 @@ check("unknown tool call is an error, not a crash",
       m._handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                  "params": {"name": "browser_nope", "arguments": {}}}
                 )["result"]["isError"] is True)
-check("server version is 1.3.9", m.VERSION == "1.3.9")
+check("server version is 1.4.0", m.VERSION == "1.4.0")
 
 # ------------------------------------------------------- scroll_to_end
 # Scripted metrics: (scrollHeight, articles, body_chars, scrollY, vh).
@@ -671,6 +671,7 @@ def _fake_close_target(tid):
 m._list_pages = _fake_list_pages
 m._new_tab = _fake_new_tab
 m._close_target = _fake_close_target
+m._target_openers = lambda: None  # v1.4.0: no opener signal in the fake-Chrome sim (v1.3.9 clicked-gate fallback)
 m._managed_tab = REAL_MANAGED_TAB
 m._tidy_tabs = REAL_TIDY_TABS
 m._snapshot_tabs = REAL_SNAPSHOT_TABS

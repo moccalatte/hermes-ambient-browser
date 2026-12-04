@@ -166,6 +166,7 @@ class TestRestoreOnExit136(unittest.TestCase):
              mock.patch.object(m, "_visible_tab_ids", return_value=set()), \
              mock.patch.object(m, "_close_target",
                                side_effect=lambda tid: close_map.get(tid, True)), \
+             mock.patch.object(m, "_target_openers", return_value=None), \
              mock.patch.object(m, "_load_hygiene",
                                return_value={"tabs_before": [
                                    {"id": "t-base"}]}), \
