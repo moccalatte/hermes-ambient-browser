@@ -286,7 +286,9 @@ If you try Windows or macOS, please open an issue with what happened
 ## Upgrading
 
 A running Python process never re-reads its file. Redeploy is always
-two steps: replace the file **and** kill the old server processes.
+three steps when the tool surface changes (a tool added, removed, or
+renamed): replace the file, kill the old server processes, **and**
+re-discover the server in the gateway — then verify.
 
 ```bash
 bash scripts/kill_mcp_servers.sh        # Linux / macOS
@@ -297,12 +299,35 @@ the task in Task Manager. **Do not `pkill -f ambient-browser-mcp.py`
 inline, and do not kill by PID inline.** Your own shell's command line
 contains the pattern, so you can kill your own SSH session. The script
 file has a clean command line, which is the whole trick. The worker
-spawns a fresh server on the next session.
+spawns a fresh server on the next session — but a fresh server process
+is NOT a fresh registration: the Hermes gateway registers an MCP
+server's tool list ONCE, at gateway start, and a stdio respawn never
+re-lists/re-registers tools. Killing the child alone only restarts the
+transport; a tool added after gateway start stays invisible to agents
+(and to `tool_search`, which reads the same registry) until the gateway
+re-discovers the server — gateway restart / reconcile. That exact gap
+cost Ronde 4 three vague runs: `browser_cdp_click` (v1.4.1) smoked
+PASS on a fresh spawn while the gateway registry still served the
+22 pre-deploy tools.
+
+Verify every deploy that changes the tool surface, BEFORE any agent
+run:
+
+```bash
+python3 scripts/mcp_registration_check.py   # exit 0 = live == cache == registry
+```
+
+Exit 2 means STALE (live tools/list disagrees with the cache/registry)
+— do not run agent browser work until re-discovery and a re-run of
+this check pass.
 
 ## Troubleshooting
 
 - **Tools not found.** Restart the gateway (MCP config is read at
-  start). Then check the server starts by hand:
+  start; the tool registry is built once at gateway start, so a tool
+  added after start stays unregistered until then — see "Upgrading").
+  Confirm with `python3 scripts/mcp_registration_check.py` (exit 0).
+  Then check the server starts by hand:
   `echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' |
   python3 ~/.local/share/browser-tools/ambient-browser-mcp.py` — it
   should answer with `serverInfo`.

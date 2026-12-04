@@ -60,7 +60,7 @@ Semua pemakai mewarisi perlindungan yang sama karena logikanya di sini.
 
 Fail-safe: CDP tak terjangkau / STATE tak terbaca -> tutup 0 tab,
 cetak peringatan, exit 0 (hook tidak pernah diblokir). Format output
-dipertahankan (baris "  CLOSE <url>" per tab yang ditutup) agar hook
+dipertahankan (baris "  CLOSE <id8> <url>" per tab yang ditutup) agar hook
 yang menghitungnya tetap jalan.
 """
 import json
@@ -248,7 +248,7 @@ def main():
             if not close_target(t["id"]):
                 print("GAGAL tutup:", url[:80])
                 continue
-        closed.append(url)
+        closed.append((t["id"][:8], url))
     print("keep-list pola:", len(pats))
     print(f"dipertahankan ({len(kept)}):")
     for u, why in kept:
@@ -257,8 +257,8 @@ def main():
         print("  SPARE tab terakhir (Chrome quit bila ditutup):",
               (spared.get("url", "") or "")[:110])
     print(f"ditutup ({len(closed)}):")
-    for u in closed:
-        print("  CLOSE", u[:110])
+    for tid8, u in closed:
+        print("  CLOSE", tid8, u[:110])
     return 0
 
 
