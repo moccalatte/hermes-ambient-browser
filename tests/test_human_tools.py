@@ -178,6 +178,19 @@ class HumanToolsTest(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertEqual(json.loads(lines[0])["tool"], "browser_human_click")
 
+    def test_human_click_selector_outside_viewport_refused(self):
+        # Ronde 6 R6-6 §5.4: selector di luar viewport DITOLAK, sama
+        # seperti browser_point (bukan diklik buta — FB4 10:15:53).
+        self.patch("_tidy_tabs", lambda: 0)
+        self.patch("_managed_tab", lambda: {"webSocketDebuggerUrl": "ws://x"})
+        self.patch("_managed_url", lambda: "https://x.com/home")
+        self.patch("_cdp_eval", lambda *a, **k: {"x": 0, "y": 5000,
+                                                 "width": 10, "height": 10,
+                                                 "visible": False, "label": ""})
+        out = self.mod.tool_browser_human_click({"selector": "div"})
+        self.assertFalse(out["ok"])
+        self.assertIn("viewport", out["error"])
+
     def test_human_click_rejects_invented_coords(self):
         self.patch("_tidy_tabs", lambda: 0)
         self.patch("_managed_url", lambda: "https://x.com/home")
@@ -263,7 +276,7 @@ class HumanToolsTest(unittest.TestCase):
         self.assertTrue(out["path"].endswith(".png"))
 
     def test_tools_list_has_new_tools_and_version(self):
-        self.assertEqual(self.mod.VERSION, "1.4.1")
+        self.assertEqual(self.mod.VERSION, "1.4.2")
         names = [t[0] for t in self.mod.TOOLS]
         for want in ("browser_point", "browser_screenshot",
                      "browser_human_click", "browser_human_scroll",
@@ -272,7 +285,7 @@ class HumanToolsTest(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         resp = self.mod._handle({"method": "initialize", "id": 1,
                                  "params": {"protocolVersion": "2024-11-05"}})
-        self.assertEqual(resp["result"]["serverInfo"]["version"], "1.4.1")
+        self.assertEqual(resp["result"]["serverInfo"]["version"], "1.4.2")
         listed = self.mod._handle({"method": "tools/list", "id": 2})
         listed_names = [t["name"] for t in listed["result"]["tools"]]
         self.assertIn("browser_human_click", listed_names)

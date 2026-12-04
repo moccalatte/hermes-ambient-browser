@@ -224,12 +224,28 @@ clicks=1, dry_run): mouseMoved -> mousePressed (left, clickCount N)
 -> mouseReleased per click, 0.25 s between events, exactly the
 R3-1 sequence; coordinates are VIEWPORT coordinates (browser_locate
 viewport_x/viewport_y) and are bounds-checked against
-window.innerWidth/innerHeight — screen x/y are REFUSED, because
-feeding screen coordinates to dispatchMouseEvent misses by the
-window offset (the same trap that sank the old human-click x,y
-path). Sets _PROC["clicked"] (a click can open a tab) and, like
+window.innerWidth/innerHeight — only out-of-bounds coordinates are
+refused; in-bounds screen x/y are ACCEPTED and click the wrong point
+(the window offset shifts them — the same trap that sank the old
+human-click x,y path), so always pass viewport_x/viewport_y from
+browser_locate. Sets _PROC["clicked"] (a click can open a tab) and, like
 every browser_* tool, runs under the D44 turn lock. No human-input
 ledger/rate limit: this is a CDP call, not a physical action.)
+(v1.4.2, Ronde 6 R6-6 §5.4+§5.5, 2026-12-04: (a) §5.5 — the
+"screen x/y are REFUSED" claim was FALSE (M3, R6-6: in-bounds
+screen coordinates passed as viewport_x/viewport_y are ACCEPTED
+and click the wrong point — the server cannot tell screen from
+viewport values, it only bounds-checks numbers). Descriptions
+fixed in the registry, the tool docstring, and this header: only
+out-of-bounds coordinates are refused; in-bounds screen
+coordinates WILL click the wrong point — always pass
+viewport_x/viewport_y from browser_locate. browser_locate's
+description now also warns it returns the FIRST match only.
+(b) §5.4 — browser_human_click(selector) now refuses an
+out-of-viewport element, same as browser_point (one-line guard
+on _resolve_point's visible flag; prevents the blind FB4
+10:15:53 click). The x/y form is unchanged (screen-bounds check
+only). VERSION 1.4.1 -> 1.4.2; tests updated to match.)
 (v1.3.7, D44 B1c — fixes for battery findings F1/F2/F5, 2026-12-03:
 (a) F1: _tidy_tabs never closes a baseline tab (in this process's
 tabs_before, or the previous process's via the hygiene file) — a
@@ -347,7 +363,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -3482,8 +3498,9 @@ def tool_browser_cdp_click(args: dict) -> dict:
     missed (wrong/stale coordinates, not a site refusal). Give
     viewport_x + viewport_y from browser_locate (its viewport_x /
     viewport_y fields); the plain x/y fields are SCREEN coordinates
-    and are refused — feeding them to dispatchMouseEvent would miss
-    by the window offset. clicks (default 1, max 3) repeats the
+    — only out-of-bounds values are refused; in-bounds screen
+    coordinates passed as viewport_x/viewport_y are ACCEPTED and
+    click the wrong point (window offset). clicks (default 1, max 3) repeats the
     press/release at the same point (clickCount increments, so 2 =
     a double-click). The click itself is trusted input; whether the
     site reacted must still be verified with browser_read /
@@ -3953,6 +3970,14 @@ def tool_browser_human_click(args: dict) -> dict:
                 _human_note("browser_human_click", a, False)
                 _human_ledger("browser_human_click", a, url, False)
                 return pt
+            if not pt.get("visible"):
+                # Ronde 6 R6-6 §5.4: samakan dengan browser_point —
+                # selector di luar viewport DITOLAK, bukan diklik buta
+                # (FB4 10:15:53: klik titik stale/di luar viewport).
+                _human_note("browser_human_click", a, False)
+                _human_ledger("browser_human_click", a, url, False)
+                return _fail(f"browser_human_click: '{selector}' is outside the visible "
+                             "viewport — scroll it into view first, then retry")
             x, y = pt["x"], pt["y"]
             label = pt.get("label", "")
         elif isinstance(x, int) and isinstance(y, int):
@@ -4462,7 +4487,7 @@ TOOLS = [
             "selector": {"type": "string", "description": "CSS selector, e.g. 'textarea[name=\"q\"]' (wins when present)"},
         },
         "required": [],
-    }, "Find an element's SCREEN coordinates (x, y) on the current page — the bridge to physical human-input clicks. Give text (visible words or aria-label) or selector. Read-only: locates, never clicks. Searches shadow roots and same-origin iframes too, so buttons inside a modal/portal are found. Use the returned x/y with human_input.py move --click when a site resists CDP clicks, or after a vision pass. If in_viewport is false, scroll the element into view first and locate again — do not click blind."),
+    }, "Find an element's SCREEN coordinates (x, y) on the current page — the bridge to physical human-input clicks. Give text (visible words or aria-label) or selector. Read-only: locates, never clicks. Searches shadow roots and same-origin iframes too, so buttons inside a modal/portal are found. Returns the FIRST match only — when several identical icon buttons exist (e.g. Threads '...' on every post), use a discriminating selector or scope; never click repeatedly at the same point hoping for a different button. Use the returned x/y with human_input.py move --click when a site resists CDP clicks, or after a vision pass. If in_viewport is false, scroll the element into view first and locate again — do not click blind."),
     ("browser_screenshot", tool_browser_screenshot, {
         "type": "object",
         "properties": {
@@ -4486,7 +4511,7 @@ TOOLS = [
             "dry_run": {"type": "boolean", "description": "Plan only, dispatch nothing (default false)"},
         },
         "required": ["viewport_x", "viewport_y"],
-    }, "Trusted CDP click (Input.dispatchMouseEvent: mouseMoved -> mousePressed -> mouseReleased) at VIEWPORT coordinates — the rung that opens icon-only menus where a JS click or a physical click misses: X's per-post caret menu and Threads' ... menu (proven live R3-1: X 2/2 hidden, Threads 1/1 hidden, first try). Give viewport_x + viewport_y from browser_locate — its plain x/y are SCREEN coordinates and are REFUSED here (feeding screen coordinates to dispatchMouseEvent misses by the window offset). Use after browser_locate returns in_viewport=true; if the element moved, locate again first — never click a stale coordinate. clicks (default 1, max 3) repeats the click at the same point. Always verify the effect afterwards with browser_read / browser_locate — a click that changes nothing means the site ignored it. Arguments: viewport_x, viewport_y (required), clicks (optional), dry_run (optional)."),
+    }, "Trusted CDP click (Input.dispatchMouseEvent: mouseMoved -> mousePressed -> mouseReleased) at VIEWPORT coordinates — the rung that opens icon-only menus where a JS click or a physical click misses: X's per-post caret menu and Threads' ... menu (proven live R3-1: X 2/2 hidden, Threads 1/1 hidden, first try). Give viewport_x + viewport_y from browser_locate — only out-of-bounds coordinates are refused; in-bounds screen coordinates WILL click the wrong point — always pass viewport_x/viewport_y from browser_locate. Use after browser_locate returns in_viewport=true; if the element moved, locate again first — never click a stale coordinate. clicks (default 1, max 3) repeats the click at the same point. Always verify the effect afterwards with browser_read / browser_locate — a click that changes nothing means the site ignored it. Arguments: viewport_x, viewport_y (required), clicks (optional), dry_run (optional)."),
     ("browser_type", tool_browser_type, {
         "type": "object",
         "properties": {

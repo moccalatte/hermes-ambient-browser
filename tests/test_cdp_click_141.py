@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser MCP v1.4.1 (Ronde 4 R4-6 —
+"""Unit tests for ambient-browser MCP v1.4.2 (Ronde 6 R6-6 §5.5 —
 browser_cdp_click: trusted CDP Input.dispatchMouseEvent at viewport
 coordinates, proven live by R3-1: X caret menu + Threads ... menu
 open first try, X 2/2 hidden, Threads 1/1 hidden).
@@ -9,9 +9,12 @@ Covers, with a stubbed CDP layer (no Chrome, no network):
       (mouseMoved -> mousePressed -> mouseReleased, button left,
       clickCount increments per repeat), 3 events per click;
   (b) tool_browser_cdp_click validation: missing coordinates fail,
-      screen x/y are REFUSED (fail-closed — feeding screen coords to
-      dispatchMouseEvent misses by the window offset), non-integer
-      coords fail, out-of-viewport coords fail, clicks clamps to
+      x/y ARGUMENT NAMES are refused (fail-closed — the tool only
+      accepts viewport_x/viewport_y; in-bounds screen-coordinate
+      VALUES passed as viewport_x/viewport_y are ACCEPTED and click
+      the wrong point — M3, R6-6, the server cannot tell screen
+      from viewport values), non-integer coords fail,
+      out-of-viewport coords fail, clicks clamps to
       1..3, dry_run dispatches nothing;
   (c) tool_browser_cdp_click success: echoes viewport coords +
       clicks + url, sets _PROC["clicked"], CDP error reported
@@ -122,12 +125,26 @@ class TestToolValidation(CdpClickTestBase):
         self.assertFalse(out["ok"])
         self.assertIn("viewport_x", out["error"])
 
-    def test_screen_xy_refused_fail_closed(self):
-        # browser_locate's plain x/y are SCREEN coordinates: feeding
-        # them to dispatchMouseEvent would miss by the window offset.
+    def test_xy_arg_names_refused_fail_closed(self):
+        # browser_locate's plain x/y are SCREEN coordinates — but what
+        # is refused here is the ARGUMENT NAMES x/y (the tool only
+        # accepts viewport_x/viewport_y). In-bounds screen VALUES
+        # passed AS viewport_x/viewport_y are accepted (M3, R6-6) —
+        # see test_screen_values_as_viewport_are_accepted.
         out = m.tool_browser_cdp_click({"x": 1141, "y": 469})
         self.assertFalse(out["ok"])
         self.assertIn("SCREEN", out["error"])
+
+    def test_screen_values_as_viewport_are_accepted(self):
+        # M3 (R6-6, Ronde 6): the server CANNOT tell screen from
+        # viewport values — it only bounds-checks numbers. In-bounds
+        # screen coordinates passed as viewport_x/viewport_y dispatch
+        # (and click the wrong point). The ONLY defense is the agent
+        # passing viewport values — hence the registry warning.
+        out = m.tool_browser_cdp_click({"viewport_x": 1141,
+                                        "viewport_y": 469})
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(self.dispatch_calls()), 3)
 
     def test_non_integer_coordinates_fail(self):
         out = m.tool_browser_cdp_click(
@@ -221,8 +238,8 @@ class TestRegistration(unittest.TestCase):
         names = [t["name"] for t in out["result"]["tools"]]
         self.assertIn("browser_cdp_click", names)
 
-    def test_version_is_141(self):
-        self.assertEqual(m.VERSION, "1.4.1")
+    def test_version_is_142(self):
+        self.assertEqual(m.VERSION, "1.4.2")
 
 
 if __name__ == "__main__":
