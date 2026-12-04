@@ -62,7 +62,7 @@ BASE = HOME / ".local" / "share" / "browser-tools"
 LOG = BASE / "ambient-browser.log"
 STATE_FILE = BASE / "ambient-browser-tab.json"
 KEEP_FILE = Path(os.path.expanduser("~/.config/browser-tools/keep-tabs.txt"))
-CLEAR_TABS = BASE / "clear-tabs.py"
+CLEAR_TABS = BASE / "scripts" / "clear-tabs.py"  # H6 (R4-7)
 CDP = os.environ.get("BROWSER_CDP_URL", "http://127.0.0.1:9222")
 
 TRIM_THRESHOLD = 10

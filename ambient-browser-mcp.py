@@ -319,10 +319,18 @@ STATE_FILE = BASE / "ambient-browser-tab.json"
 HYGIENE_FILE = BASE / "ambient-browser-hygiene.json"
 KEEP_FILE = Path.home() / ".config" / "browser-tools" / "keep-tabs.txt"
 CDP = os.environ.get("BROWSER_CDP_URL", "http://127.0.0.1:9222")
+# H1 (R4-7): kanonik human_input.py kini serumah dengan MCP ini
+# (~/dev/ambient-browser/human_input.py). Default = file di sebelah
+# MCP yang sedang jalan: di repo = repo, di deploy live
+# (~/.local/share/browser-tools/) = file live yang sama. Env
+# BROWSER_HUMAN_INPUT tetap menang bila di-set eksplisit.
 HUMAN_INPUT = Path(os.environ.get(
-    "BROWSER_HUMAN_INPUT", str(HOME / ".local" / "share" / "browser-tools" / "human_input.py")))
+    "BROWSER_HUMAN_INPUT",
+    str(Path(__file__).resolve().parent / "human_input.py")))
+# H6 (R4-7): cdp_point.py kini di scripts/ serumah dengan MCP.
 CDP_POINT = Path(os.environ.get(
-    "BROWSER_CDP_POINT", str(HOME / ".local" / "share" / "browser-tools" / "cdp_point.py")))
+    "BROWSER_CDP_POINT",
+    str(Path(__file__).resolve().parent / "scripts" / "cdp_point.py")))
 SCREENSHOT_DIR = BASE / "screenshots"
 HUMAN_LEDGER = BASE / "browser-human-actions.jsonl"
 HUMAN_RATE_LIMIT_N = 30        # max human actions ...
@@ -492,10 +500,11 @@ D44_LOCK_WAIT_S = 120           # max wait for a busy lock before refusing
 
 
 def _load_d44_lock():
-    """Load d44_browser_lock.py from beside this file (potion deploy dir)
-    or ~/.local/share/browser-tools. Returns the module or None."""
+    """Load d44_browser_lock.py from tools/ beside this file (H6),
+    or the legacy spots. Returns the module or None."""
     import importlib.util
-    for cand in (Path(__file__).resolve().parent / "d44_browser_lock.py",
+    for cand in (Path(__file__).resolve().parent / "tools" / "d44_browser_lock.py",
+                 Path(__file__).resolve().parent / "d44_browser_lock.py",
                  Path.home() / ".local" / "share" / "browser-tools"
                  / "d44_browser_lock.py"):
         try:

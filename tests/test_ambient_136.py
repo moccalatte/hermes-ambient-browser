@@ -24,7 +24,7 @@ Covers, with a stubbed CDP layer (no Chrome, no network):
       released then re-acquired; a failed release still clears the
       held flag.
   L6  Real d44_browser_lock module (only when importable in this run —
-      PYTHONPATH to d44/b3-lock-tests, or beside the MCP file):
+      PYTHONPATH to d44/b3-lock-tests, or tools/ beside the MCP file):
       _d44_ensure_lock acquires a lock dir owned by "mcp" and
       _d44_release_lock removes it.
 
@@ -57,7 +57,13 @@ def _load_real_lock():
         return d44_browser_lock
     except ImportError:
         pass
-    cand = FIXES / "d44_browser_lock.py"
+    # H6 (R4-7): modul kini di tools/; kandidat lama dipertahankan.
+    for cand in (FIXES / "tools" / "d44_browser_lock.py",
+                 FIXES / "d44_browser_lock.py"):
+        if cand.is_file():
+            break
+    else:
+        return None
     if cand.is_file():
         s2 = importlib.util.spec_from_file_location(
             "d44_browser_lock", str(cand))

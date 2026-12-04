@@ -202,11 +202,11 @@ class HumanToolsTest(unittest.TestCase):
         self.assertEqual(seen[0][2:], ["--dry-run", "scroll", "down", "2"])
 
     def test_human_input_real_script_dry_run(self):
-        """The REAL human_input.py (VM copy, md5-identical to potion):
+        """The REAL human_input.py (kanonik H1, serumah dengan MCP):
         --dry-run scroll/type plan without moving anything or needing
         xdotool / a display. Guards the flag-order fix above."""
-        script = (Path(__file__).resolve().parent.parent.parent
-                  / "human-input" / "human_input.py")
+        script = (Path(__file__).resolve().parent.parent
+                  / "human_input.py")
         if not script.exists():
             self.skipTest("human-input repo not present")
         for argv in (["--dry-run", "scroll", "down", "3"],
