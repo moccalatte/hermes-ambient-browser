@@ -106,13 +106,13 @@ check("restore: untouched agent tab -> restore_url",
 
 # ------------------------------------------------------------- tools/list
 names = [t[0] for t in m.TOOLS]
-check("22 tools registered", len(names) == 22)
+check("23 tools registered", len(names) == 23)
 check("tool names unique", len(set(names)) == len(names))
 check("new tools present",
       all(n in names for n in ("browser_scroll_to_end",
                                "browser_read_replies", "browser_locate",
                                "browser_screenshot", "browser_safe_collect",
-                               "browser_safe_mode")))
+                               "browser_safe_mode", "browser_cdp_click")))
 check("old tools still present",
       all(n in names for n in ("browser_open", "browser_wait",
                                "browser_scroll", "browser_click_post",
@@ -121,7 +121,7 @@ check("old tools still present",
                                "browser_list_tabs", "browser_done")))
 resp = m._handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 listed = resp["result"]["tools"]
-check("tools/list returns 22 tools", len(listed) == 22)
+check("tools/list returns 23 tools", len(listed) == 23)
 check("every description carries the VIA_TOOL_CALL prefix",
       all(t["description"].startswith(m.VIA_TOOL_CALL) for t in listed))
 check("initialize echoes a known protocol version",
@@ -134,7 +134,7 @@ check("unknown tool call is an error, not a crash",
       m._handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                  "params": {"name": "browser_nope", "arguments": {}}}
                 )["result"]["isError"] is True)
-check("server version is 1.4.0", m.VERSION == "1.4.0")
+check("server version is 1.4.1", m.VERSION == "1.4.1")
 
 # ------------------------------------------------------- scroll_to_end
 # Scripted metrics: (scrollHeight, articles, body_chars, scrollY, vh).

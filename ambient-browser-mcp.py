@@ -25,6 +25,11 @@ persistent Chrome via CDP :9222 — v1.3.3, D43):
 - browser_read_replies(max_replies, expand_rounds): structured replies on
   a post detail page — expands "show more replies", scrolls, dedupes.
 - browser_click(text): click a button/link by its visible text.
+- browser_cdp_click(viewport_x, viewport_y, clicks): trusted CDP click
+  (Input.dispatchMouseEvent) at VIEWPORT coordinates from
+  browser_locate — the rung that opens icon-only menus (X caret,
+  Threads ...) where JS el.click() and physical clicks missed
+  (R3-1, v1.4.1).
 - browser_locate(text, selector): screen coordinates of an element (the
   bridge to OS-level human-input clicks — read-only, clicks nothing).
 - browser_screenshot(): PNG of your own tab for the vision step.
@@ -209,6 +214,22 @@ Dre clicking a link inside the agent's tab — which he never does;
 the tab is exclusive to the session) is indistinguishable from the
 agent's own click and closes at exit; a tab opened with
 rel=noopener (opener suppressed) leaks instead of closing.)
+(v1.4.1, Ronde 4 R4-6 — browser_cdp_click, 2026-12-04: R3-1 proved
+live that a trusted CDP click (Input.dispatchMouseEvent) at fresh
+viewport coordinates opens the X caret menu and the Threads ...
+menu first try (X 2/2 hidden, Threads 1/1 hidden) — but no agent
+tool called dispatchMouseEvent, so the mechanism was unreachable
+from Mayo. New tool browser_cdp_click(viewport_x, viewport_y,
+clicks=1, dry_run): mouseMoved -> mousePressed (left, clickCount N)
+-> mouseReleased per click, 0.25 s between events, exactly the
+R3-1 sequence; coordinates are VIEWPORT coordinates (browser_locate
+viewport_x/viewport_y) and are bounds-checked against
+window.innerWidth/innerHeight — screen x/y are REFUSED, because
+feeding screen coordinates to dispatchMouseEvent misses by the
+window offset (the same trap that sank the old human-click x,y
+path). Sets _PROC["clicked"] (a click can open a tab) and, like
+every browser_* tool, runs under the D44 turn lock. No human-input
+ledger/rate limit: this is a CDP call, not a physical action.)
 (v1.3.7, D44 B1c — fixes for battery findings F1/F2/F5, 2026-12-03:
 (a) F1: _tidy_tabs never closes a baseline tab (in this process's
 tabs_before, or the previous process's via the hygiene file) — a
@@ -318,7 +339,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -3420,6 +3441,102 @@ def tool_browser_click(args: dict) -> dict:
         return _fail(f"browser_click: {e}")
 
 
+def _cdp_click_at(ws_url: str, vx: int, vy: int, clicks: int = 1) -> None:
+    """Trusted CDP click at VIEWPORT coordinates (v1.4.1, Ronde 4 R4-6).
+
+    Input.dispatchMouseEvent sequence proven live by R3-1 (2026-12-04):
+    mouseMoved -> mousePressed (left, clickCount N) -> mouseReleased,
+    0.25 s between events; no JS el.click(), no X11. Coordinates are
+    VIEWPORT coordinates (browser_locate's viewport_x/viewport_y) —
+    never screen x/y (those miss by the window offset). Raises on a
+    CDP error so the caller reports honestly.
+    """
+    for i in range(clicks):
+        n = i + 1
+        for typ, extra in (("mouseMoved", {}),
+                           ("mousePressed", {"button": "left",
+                                             "clickCount": n}),
+                           ("mouseReleased", {"button": "left",
+                                              "clickCount": n})):
+            _cdp_call(ws_url, "Input.dispatchMouseEvent",
+                      {"type": typ, "x": vx, "y": vy, **extra},
+                      timeout=10.0)
+            time.sleep(0.25)
+
+
+def tool_browser_cdp_click(args: dict) -> dict:
+    """Trusted CDP click at viewport coordinates (v1.4.1, Ronde 4 R4-6).
+
+    R3-1 proved live that this — and only this — opens the X caret
+    menu and the Threads ... menu first try, where browser_click's
+    JS el.click() and browser_human_click's physical click both
+    missed (wrong/stale coordinates, not a site refusal). Give
+    viewport_x + viewport_y from browser_locate (its viewport_x /
+    viewport_y fields); the plain x/y fields are SCREEN coordinates
+    and are refused — feeding them to dispatchMouseEvent would miss
+    by the window offset. clicks (default 1, max 3) repeats the
+    press/release at the same point (clickCount increments, so 2 =
+    a double-click). The click itself is trusted input; whether the
+    site reacted must still be verified with browser_read /
+    browser_locate afterwards — a click that changes nothing means
+    the site ignored it.
+    """
+    try:
+        a = args or {}
+        vx = a.get("viewport_x")
+        vy = a.get("viewport_y")
+        if vx is None or vy is None:
+            return _fail("browser_cdp_click needs VIEWPORT coordinates — "
+                         "viewport_x + viewport_y from browser_locate "
+                         "(its plain x/y are SCREEN coordinates and "
+                         "would miss by the window offset; re-locate "
+                         "and pass viewport_x/viewport_y)")
+        try:
+            vx, vy = int(vx), int(vy)
+        except (TypeError, ValueError):
+            return _fail("browser_cdp_click: viewport_x/viewport_y must "
+                         "be integers")
+        try:
+            clicks = int(a.get("clicks", 1))
+        except (TypeError, ValueError):
+            return _fail("browser_cdp_click: clicks must be an integer")
+        clicks = max(1, min(clicks, 3))
+        dry_run = bool(a.get("dry_run"))
+        _tidy_tabs()
+        tab = _managed_tab()
+        ws_url = tab.get("webSocketDebuggerUrl")
+        try:
+            w = int(_cdp_eval(ws_url, "window.innerWidth",
+                              timeout=5.0) or 0)
+            h = int(_cdp_eval(ws_url, "window.innerHeight",
+                              timeout=5.0) or 0)
+        except Exception:
+            w, h = 0, 0
+        if w and h and not (0 <= vx < w and 0 <= vy < h):
+            return _fail(f"browser_cdp_click: ({vx}, {vy}) is outside "
+                         f"the viewport {w}x{h} — scroll the element "
+                         "into view, locate again (browser_locate), "
+                         "and click the fresh viewport coordinates; "
+                         "never click a stale coordinate")
+        if dry_run:
+            return _ok(dry_run=True, viewport_x=vx, viewport_y=vy,
+                       clicks=clicks,
+                       note="dry-run: no click dispatched")
+        _cdp_click_at(ws_url, vx, vy, clicks)
+        _PROC["clicked"] = True  # a click can open a new tab (target=_blank)
+        _log(f"cdp click at viewport ({vx}, {vy}) x{clicks}")
+        time.sleep(1.0)
+        url = _cdp_eval(ws_url, "window.location.href",
+                        timeout=5.0) or ""
+        return _ok(viewport_x=vx, viewport_y=vy, clicks=clicks, url=url,
+                   note="Trusted CDP click done. Verify with "
+                        "browser_read / browser_locate — a click that "
+                        "changes nothing means the site ignored it; "
+                        "do not claim success from the click alone.")
+    except Exception as e:
+        return _fail(f"browser_cdp_click: {e}")
+
+
 def tool_browser_type(args: dict) -> dict:
     """Type into a text field — with focus verification (D43, F4).
 
@@ -4351,6 +4468,16 @@ TOOLS = [
         },
         "required": ["text"],
     }, "Click a button or link on the current page by its visible text — e.g. 'Show more', 'Show more replies', 'Following'. Icon buttons with no visible text are matched by their aria-label or title instead (e.g. Gemini's send button, aria-label 'Kirim pesan'). Buttons inside a modal/portal or shadow DOM are found too (visible + exact-text matches win; a match inside an open dialog outranks a background copy). Use this for buttons and menus; do NOT use browser_exec JS or computer_use to click. Arguments: text (the visible words — or the button's aria-label — on what to click, required). Returns what was clicked, the new URL, and screen x/y (use them with browser_human_click if the CDP click did not take effect — e.g. dialog_still_open=true)."),
+    ("browser_cdp_click", tool_browser_cdp_click, {
+        "type": "object",
+        "properties": {
+            "viewport_x": {"type": "integer", "description": "Viewport X from browser_locate (its viewport_x field — NOT the screen x)"},
+            "viewport_y": {"type": "integer", "description": "Viewport Y from browser_locate (its viewport_y field — NOT the screen y)"},
+            "clicks": {"type": "integer", "description": "How many clicks at the same point (default 1, max 3; 2 = double-click)"},
+            "dry_run": {"type": "boolean", "description": "Plan only, dispatch nothing (default false)"},
+        },
+        "required": ["viewport_x", "viewport_y"],
+    }, "Trusted CDP click (Input.dispatchMouseEvent: mouseMoved -> mousePressed -> mouseReleased) at VIEWPORT coordinates — the rung that opens icon-only menus where a JS click or a physical click misses: X's per-post caret menu and Threads' ... menu (proven live R3-1: X 2/2 hidden, Threads 1/1 hidden, first try). Give viewport_x + viewport_y from browser_locate — its plain x/y are SCREEN coordinates and are REFUSED here (feeding screen coordinates to dispatchMouseEvent misses by the window offset). Use after browser_locate returns in_viewport=true; if the element moved, locate again first — never click a stale coordinate. clicks (default 1, max 3) repeats the click at the same point. Always verify the effect afterwards with browser_read / browser_locate — a click that changes nothing means the site ignored it. Arguments: viewport_x, viewport_y (required), clicks (optional), dry_run (optional)."),
     ("browser_type", tool_browser_type, {
         "type": "object",
         "properties": {
