@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser MCP v1.4.2 (Ronde 6 R6-6 §5.5 —
+"""Unit tests for ambient-browser MCP v1.4.3 (Ronde 6 R6-6 §5.5 —
 browser_cdp_click: trusted CDP Input.dispatchMouseEvent at viewport
 coordinates, proven live by R3-1: X caret menu + Threads ... menu
 open first try, X 2/2 hidden, Threads 1/1 hidden).
@@ -239,7 +239,7 @@ class TestRegistration(unittest.TestCase):
         self.assertIn("browser_cdp_click", names)
 
     def test_version_is_142(self):
-        self.assertEqual(m.VERSION, "1.4.2")
+        self.assertEqual(m.VERSION, "1.4.3")
 
 
 if __name__ == "__main__":

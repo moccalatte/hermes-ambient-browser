@@ -231,6 +231,22 @@ human-click x,y path), so always pass viewport_x/viewport_y from
 browser_locate. Sets _PROC["clicked"] (a click can open a tab) and, like
 every browser_* tool, runs under the D44 turn lock. No human-input
 ledger/rate limit: this is a CDP call, not a physical action.)
+(v1.4.3, Ronde 7 R7-2 §5.3, 2026-12-04: browser_type's field finder
+now uses the SAME deep traversal as _LOCATE_JS (queryDeep: open
+shadow roots + same-origin iframes), so it can type into a field
+that only exists inside shadow DOM (Reddit search, T-Reddit probe:
+the visible field is textarea[name="q"] in
+reddit-search-large > faceplate-search-input, 391x20 — NOT an
+input; the flat input[name="q"] is a hidden 0x0 decoy). The
+no-selector candidate list is now collected deep as well, with
+the same ambiguous -> refuse + list behaviour (never guess).
+document.activeElement stops at the shadow HOST, so both focus
+checks now walk down shadowRoot.activeElement to the field that
+actually has focus — otherwise every shadow field found would
+fail focus_ok. Flat-DOM pages behave exactly as before:
+queryDeep(document, sel) == document.querySelector(sel) there,
+and the candidate list is the same set. VERSION 1.4.2 -> 1.4.3;
+tests updated to match.)
 (v1.4.2, Ronde 6 R6-6 §5.4+§5.5, 2026-12-04: (a) §5.5 — the
 "screen x/y are REFUSED" claim was FALSE (M3, R6-6: in-bounds
 screen coordinates passed as viewport_x/viewport_y are ACCEPTED
@@ -363,7 +379,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -3583,6 +3599,15 @@ def tool_browser_type(args: dict) -> dict:
        within 600 s is refused (see _check_duplicate_submit) unless
        confirm_not_posted=true attests the first submit was verified
        as not landed.
+    4. DEEP TRAVERSAL (R7-2, §5.3): the finder uses the same
+       queryDeep as _LOCATE_JS — open shadow roots and same-origin
+       iframes are entered, so a field that only exists inside
+       shadow DOM (Reddit search: textarea[name="q"]) is found the
+       same way browser_locate finds it. The no-selector candidate
+       list is collected deep too, with the same ambiguous-refuses
+       rule. document.activeElement stops at the shadow HOST, so
+       both focus checks walk down shadowRoot.activeElement to the
+       field that actually has focus. Closed roots stay unreachable.
     """
     try:
         a = args or {}
@@ -3600,6 +3625,14 @@ def tool_browser_type(args: dict) -> dict:
         # prompt box is a contenteditable div, Google's is a textarea).
         # With no selector, ALL visible candidates are returned so an
         # ambiguous page fails loudly instead of typing into the wrong one.
+        # R7-2 §5.3: deep traversal (queryDeep, same as _LOCATE_JS) —
+        # open shadow roots + same-origin iframes are entered, so the
+        # Reddit search field (textarea[name="q"] inside two nested
+        # open shadow roots) is found; the flat-DOM behaviour is
+        # unchanged (queryDeep == querySelector where there is no
+        # shadow DOM). Candidates are collected deep for the same
+        # ambiguous check; focus is verified via deepActive() because
+        # document.activeElement stops at the shadow host.
         token = secrets.token_hex(4)
         found = _cdp_eval(ws_url, """(() => {
           const sel = %s;
@@ -3615,8 +3648,43 @@ def tool_browser_type(args: dict) -> dict:
               getComputedStyle(el).visibility !== 'hidden' &&
               !el.disabled && !el.readOnly;
           }
-          const cands = [...document.querySelectorAll('textarea, input[type="text"], input[type="search"], input:not([type]), [contenteditable="true"]')].filter(vis);
-          let el = sel ? document.querySelector(sel) : null;
+          function queryDeep(root, selector) {
+            if (!root) return null;
+            let el = null;
+            try { el = root.querySelector(selector); } catch (e) {}
+            if (el) return el;
+            let all = [];
+            try { all = [...root.querySelectorAll('*')]; } catch (e) {}
+            for (const n of all) {
+              if (n.shadowRoot) { el = queryDeep(n.shadowRoot, selector); if (el) return el; }
+              if (n.tagName === 'IFRAME') {
+                try { if (n.contentDocument) { el = queryDeep(n.contentDocument, selector); if (el) return el; } } catch (e) {}
+              }
+            }
+            return null;
+          }
+          function collectDeep(root, selector, out) {
+            if (!root) return;
+            try { for (const e of root.querySelectorAll(selector)) out.push(e); } catch (e) {}
+            let all = [];
+            try { all = [...root.querySelectorAll('*')]; } catch (e) {}
+            for (const n of all) {
+              if (n.shadowRoot) collectDeep(n.shadowRoot, selector, out);
+              if (n.tagName === 'IFRAME') {
+                try { if (n.contentDocument) collectDeep(n.contentDocument, selector, out); } catch (e) {}
+              }
+            }
+          }
+          function deepActive() {
+            let ae = document.activeElement;
+            while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+            return ae;
+          }
+          const CAND_SEL = 'textarea, input[type="text"], input[type="search"], input:not([type]), [contenteditable="true"]';
+          const allCands = [];
+          collectDeep(document, CAND_SEL, allCands);
+          const cands = allCands.filter(vis);
+          let el = sel ? queryDeep(document, sel) : null;
           if (sel && el && !vis(el)) return {error: 'selector matches a hidden/disabled/read-only field'};
           if (sel && !el) return null;
           if (!sel && cands.length === 0) return null;
@@ -3628,7 +3696,7 @@ def tool_browser_type(args: dict) -> dict:
           el.focus();
           el.scrollIntoView({block: 'center'});
           el.dataset.mayoFocus = token;
-          const ae = document.activeElement;
+          const ae = deepActive();
           return {field: desc(el),
             focus_ok: !!(ae && ae.dataset && ae.dataset.mayoFocus === token),
             active: ae ? desc(ae) : null,
@@ -3671,8 +3739,12 @@ def tool_browser_type(args: dict) -> dict:
         # (Gemini, Google) pick the text up — setting .value via JS does not.
         # Re-verify focus immediately before typing: nothing else ran
         # between the check above and this call except the dedup read.
+        # R7-2 §5.3: walk down shadowRoot.activeElement like the finder
+        # (document.activeElement stops at the shadow host).
         focus_now = _cdp_eval(ws_url,
-                              "(() => { const ae = document.activeElement; "
+                              "(() => { let ae = document.activeElement; "
+                              "while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) "
+                              "ae = ae.shadowRoot.activeElement; "
                               "return ae && ae.dataset ? (ae.dataset.mayoFocus || '') : ''; })()",
                               timeout=5.0)
         if focus_now != token:
@@ -4521,7 +4593,7 @@ TOOLS = [
             "confirm_not_posted": {"type": "boolean", "description": "ONLY after verifying the first identical submit did NOT land: retry an otherwise-refused duplicate submit (default false)"},
         },
         "required": ["text"],
-    }, "Type text into a text field on the current page — a search box, a chat prompt (Gemini), a comment box. Use after browser_open. If selector is omitted and the page has MORE THAN ONE visible text field, the call is REFUSED with the candidate list — pass selector for the field you mean (never let it guess a comment box for the composer). Typing proceeds only when the focused element IS the intended field (focus_ok in the result). An identical submit=true to the same page within 600 s is refused (duplicate-submit guard) — verify first whether the first submit landed, and only then retry with confirm_not_posted=true. After submit=true on a chat prompt, the answer takes several seconds — call browser_read again after a short wait; do NOT conclude it failed from the first read. Do NOT use browser_exec or computer_use to type. Arguments: text (required), selector (optional), submit (optional, default false), confirm_not_posted (optional). Returns what was typed, the field, focus_ok, and the page URL/title."),
+    }, "Type text into a text field on the current page — a search box, a chat prompt (Gemini), a comment box. The field finder traverses open shadow roots and same-origin iframes (same deep traversal as browser_locate, server 1.4.3) — a field that only exists inside shadow DOM, e.g. Reddit's search textarea[name=\"q\"], is found; a selector that matches only a hidden flat decoy is still refused. Use after browser_open. If selector is omitted and the page has MORE THAN ONE visible text field, the call is REFUSED with the candidate list — pass selector for the field you mean (never let it guess a comment box for the composer). Typing proceeds only when the focused element IS the intended field (focus_ok in the result). An identical submit=true to the same page within 600 s is refused (duplicate-submit guard) — verify first whether the first submit landed, and only then retry with confirm_not_posted=true. After submit=true on a chat prompt, the answer takes several seconds — call browser_read again after a short wait; do NOT conclude it failed from the first read. Do NOT use browser_exec or computer_use to type. Arguments: text (required), selector (optional), submit (optional, default false), confirm_not_posted (optional). Returns what was typed, the field, focus_ok, and the page URL/title."),
     ("browser_back", tool_browser_back, {
         "type": "object",
         "properties": {},
