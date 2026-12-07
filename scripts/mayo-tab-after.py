@@ -77,6 +77,19 @@ Batas jujur (bukan kegagalan implementasi — batas lapisan hook):
   Target.getTargets; bila sudah tertutup duluan (oleh cron / MCP),
   anaknya bocor (leak) — bukan dibunuh. Ini batas sinyal Chrome,
   bukan batas hook: MCP _opener_veto punya sifat yang sama.
+- v1.2 (Fase Perbaikan W-D butir 23, 2026-12-07): batas di atas
+  DITUTUP untuk jendela sesi yang sama — MCP v1.4.4 kini merekam
+  tautan opener→anak yang TERBUKTI (opener == own tab saat
+  _tidy_tabs mengklaim) ke STATE "opener_links", dan hook ini
+  membaca tautan itu sebagai bukti pengganti sinyal live: aturan
+  baru "opener-orphan-link" menutup anak-klik bila tautannya
+  menyebut own tab milik pid yang MATI, URL tab masih sama seperti
+  saat tautan dicatat (tab yang sudah dinavigasi ulang mungkin
+  tab Dre sekarang), dan tautan berumur <24 jam. Tanpa tautan,
+  URL berubah, atau tautan kedaluwarsa -> tetap spare (leak).
+  Tautan TIDAK menembus baseline: anak yang sudah masuk snapshot
+  sesi berikutnya tetap milik sesi itu (aturan Dre) — jendela
+  tautan adalah sesi yang sama, sesudah pembukanya mati duluan.
 
 Fail-open: semua error ditelan, selalu exit 0, stdout selalu JSON "{}".
 Mode test: session_id diawali "test-" (dipakai `hermes hooks test`)
@@ -125,7 +138,7 @@ STATE_FILE = BASE / "ambient-browser-tab.json"
 HYGIENE_FILE = BASE / "ambient-browser-hygiene.json"
 KEEP_FILE = Path.home() / ".config" / "browser-tools" / "keep-tabs.txt"
 CDP = os.environ.get("BROWSER_CDP_URL", "http://127.0.0.1:9222")
-HOOK_VERSION = "1.1"
+HOOK_VERSION = "1.2"
 
 BROWSER_DONE_NAMES = {
     "mcp__ambient_browser__browser_done",
@@ -362,7 +375,8 @@ def _load_registry() -> tuple:
     """Registry atribusi MCP (STATE + hygiene), best-effort.
 
     Returns (registry, ok). registry = {"tabs_by_pid": {pid_str: tid},
-    "seen": {tid: pid}, "created": set(tid), "hygiene_created": set(tid)}.
+    "seen": {tid: pid}, "created": set(tid), "hygiene_created": set(tid),
+    "opener_links": {tid: {"opener", "url", "ts"}} (v1.2).
     "tabs" = own tab tiap proses server MCP; "seen" = tab yang diklaim
     tiap proses; "created" = semua own tab yang pernah dibuat server
     (hanya ditulis MCP saat membuat own tab — tab Dre tidak pernah
@@ -373,7 +387,7 @@ def _load_registry() -> tuple:
     memakai lock (hanya baca; bacaan robek -> JSON error -> ok=False).
     """
     reg = {"tabs_by_pid": {}, "seen": {}, "created": set(),
-           "hygiene_created": set()}
+           "hygiene_created": set(), "opener_links": {}}
     ok = True
     try:
         if STATE_FILE.exists():
@@ -383,6 +397,8 @@ def _load_registry() -> tuple:
             reg["seen"] = {t: p for t, p in
                            (st.get("seen") or {}).items() if t}
             reg["created"] = {t for t in (st.get("created") or []) if t}
+            reg["opener_links"] = {t: v for t, v in
+                                   (st.get("opener_links") or {}).items() if t}
         else:
             ok = False
     except Exception:
@@ -421,6 +437,16 @@ def find_baseline(session: str, turn: str):
     return None, "no baseline snapshot for this session/turn"
 
 
+def _link_fresh(link: dict) -> bool:
+    """True bila tautan opener-link berumur <24 jam (v1.2)."""
+    try:
+        ts = datetime.fromisoformat(str((link or {}).get("ts") or "").replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+        return 0 <= age <= 24 * 3600
+    except Exception:
+        return False
+
+
 def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
                   openers: dict | None = None, registry: dict | None = None):
     """Pure: tab mana yang boleh ditutup — sadar-sesi (R5-A1).
@@ -446,6 +472,12 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
           created_by_agent, tanpa rekaman pid sama sekali, opener
           None (own tab yang rekaman pid-nya ter-prune — dibuat agen
           berdasarkan konstruksi, bukan tab Dre);
+      close opener-orphan-link (v1.2): tautan persisten STATE
+          "opener_links" menyebut tab ini anak-klik dari own tab
+          milik pid yang MATI, URL tab masih sama seperti saat
+          tautan dicatat, tautan <24 jam — bukti pengganti sinyal
+          opener live yang sudah hilang karena pembukanya tertutup
+          duluan;
       close own-tab-orphan-degraded: sinyal opener tak terbaca —
           hanya aturan STATE-only di atas yang masih jalan, sisanya
           spare.
@@ -479,6 +511,7 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
     created = set(reg.get("created") or []) | set(reg.get("hygiene_created") or [])
     own_live = {tid for pid, tid in tabs_by_pid.items() if _pid_alive(pid)}
     own_dead = {tid for pid, tid in tabs_by_pid.items() if not _pid_alive(pid)}
+    links = reg.get("opener_links") or {}
     openers_known = openers is not None
     openers = openers or {}
 
@@ -506,6 +539,16 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
         if owner is not None and _pid_alive(owner):
             reasons[tid] = "spare:seen-live"
             kept.append(url)
+            continue
+        # --- v1.2: tautan opener persisten — pembuka sudah mati duluan,
+        # --- tapi MCP merekam buktinya saat pembuka masih hidup. Aturan
+        # --- ini jalan di mode normal MAUPUN degraded (buktinya dari
+        # --- STATE, bukan sinyal live). ---
+        link = links.get(tid) or {}
+        if (isinstance(link, dict) and link.get("opener") in own_dead
+                and link.get("url") == url and _link_fresh(link)):
+            candidates.append((t, "close:opener-orphan-link"))
+            reasons[tid] = "close:opener-orphan-link"
             continue
         # --- degraded: sinyal opener mati — hanya aturan STATE-only. ---
         if not openers_known:

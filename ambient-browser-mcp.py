@@ -247,6 +247,23 @@ fail focus_ok. Flat-DOM pages behave exactly as before:
 queryDeep(document, sel) == document.querySelector(sel) there,
 and the candidate list is the same set. VERSION 1.4.2 -> 1.4.3;
 tests updated to match.)
+(v1.4.4, Fase Perbaikan W-D butir 23/24, 2026-12-07: opener-link
+persistence — the R5-A1 follow-up leak, closed. Target.getTargets
+only reports openerId while the opener tab is still alive; once the
+opener closes first (cron, an earlier browser_done, the last-page
+guard sparing the child), its click-children become unattributed and
+leak forever — every closer spares them, and once a later session
+snapshots them they are baseline-protected as Dre's. Now _tidy_tabs
+records the proven link at claim time in STATE "opener_links"
+{child: {opener, owner, url, ts}} — only when the live opener IS
+this process's own tab — and the exit path, the tidy dead-owner
+close, and _skip_reason accept that persisted link as proof when
+the live opener is gone, provided the tab's URL is unchanged since
+the link was recorded and the link is <24 h old (a navigated tab
+is Dre's now, and a stale link proves nothing). The hook
+mayo-tab-after v1.2 reads the same STATE links. Leak direction
+unchanged everywhere else: no link, changed URL, or expired link
+still spares. VERSION 1.4.3 -> 1.4.4; tests updated to match.)
 (v1.4.2, Ronde 6 R6-6 §5.4+§5.5, 2026-12-04: (a) §5.5 — the
 "screen x/y are REFUSED" claim was FALSE (M3, R6-6: in-bounds
 screen coordinates passed as viewport_x/viewport_y are ACCEPTED
@@ -379,7 +396,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -865,7 +882,11 @@ def _load_state() -> dict:
     # anymore, kept for rollback); "tabs" maps pid -> that process's own
     # tab; "seen" maps tab id -> pid that first observed it appear after
     # its snapshot (attribution for the exit diff-close); "created" is
-    # the union of agent-created tab ids.
+    # the union of agent-created tab ids. "opener_links" (v1.4.4) maps a
+    # claimed click-child tab id -> {"opener": own-tab id, "owner": pid,
+    # "url": url at claim time, "ts": ISO time} — the persisted proof
+    # that the child came from that owner's own tab, surviving the
+    # opener tab itself closing.
     return {"managed": None, "created": [], "tabs": {}, "seen": {}}
 
 
@@ -1027,7 +1048,9 @@ def _claimable_new_tab(url: str, opener_id: str | None,
 
 def _opener_veto(tid: str, owner: str | None, my_pid: str,
                  my_own_tabs: set | None, tabs_by_pid: dict | None,
-                 openers: dict | None, is_blank: bool = False) -> bool:
+                 openers: dict | None, is_blank: bool = False,
+                 opener_links: dict | None = None,
+                 url: str | None = None) -> bool:
     """Pure (v1.4.0): True when the opener record CONTRADICTS the
     owner record, so the tab must NOT close on that owner record.
 
@@ -1056,7 +1079,63 @@ def _opener_veto(tid: str, owner: str | None, my_pid: str,
         expected = {(tabs_by_pid or {}).get(owner)}
     else:
         return False
-    return openers.get(tid) not in expected
+    if openers.get(tid) in expected:
+        return False
+    # v1.4.4: the live opener is gone or contradicts the owner record —
+    # but a persisted opener-link recorded when the opener was alive
+    # proves the child came from that owner's own tab. The link only
+    # counts when the tab's URL is unchanged since the claim (a
+    # navigated tab may be Dre's now) and the link is fresh.
+    if opener_links and url:
+        link = (opener_links or {}).get(tid) or {}
+        if _opener_link_proves(link, expected, url):
+            return False
+    return True
+
+
+_OPENER_LINK_TTL_S = 24 * 3600
+_OPENER_LINKS_MAX = 200
+
+
+def _opener_link_proves(link: dict, expected_openers, url: str) -> bool:
+    """Pure (v1.4.4): does a persisted opener-link prove this tab came
+    from one of the expected own tabs? True only when the link names
+    an expected opener, the tab's URL is unchanged since the claim,
+    and the link is <24 h old. Anything else proves nothing (leak)."""
+    try:
+        if not isinstance(link, dict):
+            return False
+        if link.get("opener") not in set(expected_openers or ()):
+            return False
+        if link.get("url") != url:
+            return False
+        ts = datetime.fromisoformat(str(link.get("ts") or "").replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - ts).total_seconds()
+        return 0 <= age <= _OPENER_LINK_TTL_S
+    except Exception:
+        return False
+
+
+def _prune_opener_links(links: dict, live_ids: set) -> dict:
+    """Pure (v1.4.4): drop links whose child tab is gone or whose link
+    expired; cap at _OPENER_LINKS_MAX, oldest first."""
+    now = datetime.now(timezone.utc)
+    kept = {}
+    for tid, link in (links or {}).items():
+        if tid not in live_ids:
+            continue
+        try:
+            ts = datetime.fromisoformat(str((link or {}).get("ts") or "").replace("Z", "+00:00"))
+            if (now - ts).total_seconds() > _OPENER_LINK_TTL_S:
+                continue
+        except Exception:
+            continue
+        kept[tid] = link
+    if len(kept) > _OPENER_LINKS_MAX:
+        ordered = sorted(kept.items(),
+                         key=lambda kv: str((kv[1] or {}).get("ts") or ""))
+        kept = dict(ordered[-_OPENER_LINKS_MAX:])
+    return kept
 
 
 def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
@@ -1064,7 +1143,9 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
                         clicked: bool, blank_ids: set | None = None,
                         visible_ids: set | None = None,
                         openers: dict | None = None,
-                        own_tab_ids: set | None = None) -> set:
+                        own_tab_ids: set | None = None,
+                        opener_links: dict | None = None,
+                        url_by_tid: dict | None = None) -> set:
     """Pure: which tab ids may this process close at exit?
 
     - its own tab: always (it created it);
@@ -1096,6 +1177,10 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
       repaired here instead of killing Dre's tab. Pass openers=None
       (unknown) to keep the v1.3.9 behavior; pass the live map to
       enforce the veto. Blank/newtab tabs are never vetoed.
+    - v1.4.4 (W-D): a persisted opener-link (opener_links + url_by_tid)
+      overrides the veto when the live opener is gone: the link proves
+      the child came from the expected own tab, the URL is unchanged,
+      and the link is <24 h old. Without a valid link the veto stands.
     Never: tabs from before (Dre's), tabs owned by a LIVE other process,
     the currently-visible tab. (Keep-list matches are filtered by the
     caller, which knows the tab URLs.)
@@ -1125,7 +1210,8 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
             # fallback) is repaired here instead of killing Dre's tab.
             # Blank tabs are never vetoed (agent chrome only).
             if _opener_veto(tid, owner, my_pid, own_tab_ids,
-                            tabs_by_pid, openers, tid in blank_ids):
+                            tabs_by_pid, openers, tid in blank_ids,
+                            opener_links, (url_by_tid or {}).get(tid)):
                 continue
             out.add(tid)
         elif owner is not None and not _pid_alive(owner):
@@ -1134,7 +1220,8 @@ def _cleanup_candidates(live_ids: set, before_ids: set, own_tab: str | None,
             # A stale v1.3.9 claim (clicked-gate, opener anything
             # else) never closes a content tab on this path.
             if _opener_veto(tid, owner, my_pid, own_tab_ids,
-                            tabs_by_pid, openers, tid in blank_ids):
+                            tabs_by_pid, openers, tid in blank_ids,
+                            opener_links, (url_by_tid or {}).get(tid)):
                 continue
             out.add(tid)
         elif owner is None and tid in blank_ids:
@@ -1453,9 +1540,39 @@ def _tidy_tabs() -> int:
                             own, bool(_PROC.get("clicked")),
                             openers_known):
                         seen[tid] = my_pid
+                        # v1.4.4: record the proven opener-link at claim
+                        # time — the live opener is the proof, and it
+                        # vanishes the moment the opener tab closes.
+                        # Only for content tabs whose opener IS my own
+                        # tab (blank/newtab close on the blank rules).
+                        if (openers_known and url not in ("about:blank", "chrome://newtab/")
+                                and (openers or {}).get(tid) == own):
+                            links = state.get("opener_links") or {}
+                            links[tid] = {
+                                "opener": own, "owner": my_pid, "url": url,
+                                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                            state["opener_links"] = links
                         if url not in ("about:blank", "chrome://newtab/"):
                             _log(f"tidy claim tab {url!r} "
                                  f"(opener={str((openers or {}).get(tid))[:8]})")
+                # v1.4.4: repair fallback claims — a tab claimed while
+                # the opener signal was down gets its link now that the
+                # opener is known and proves it came from my own tab.
+                if openers_known:
+                    links = state.get("opener_links") or {}
+                    changed = False
+                    for tid, t in live.items():
+                        if (seen.get(tid) == my_pid and tid not in before
+                                and tid not in links
+                                and (openers or {}).get(tid) == own
+                                and t.get("url", "") not in ("about:blank", "chrome://newtab/")):
+                            links[tid] = {
+                                "opener": own, "owner": my_pid,
+                                "url": t.get("url", ""),
+                                "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+                            changed = True
+                    if changed:
+                        state["opener_links"] = links
             seen = {tid: pid for tid, pid in seen.items() if tid in live}
             # Owners: tabs_map pid->tid inverted, plus seen tid->pid.
             owner_of = {}
@@ -1498,7 +1615,8 @@ def _tidy_tabs() -> int:
                 # mid-turn tab must not become a tidy kill. Blank tabs
                 # keep the spare-blank rule (agent chrome only).
                 if is_dead_owner and url not in ("about:blank", "chrome://newtab/") and _opener_veto(
-                        tid, owner, my_pid, None, tabs_map, openers):
+                        tid, owner, my_pid, None, tabs_map, openers,
+                        False, state.get("opener_links") or {}, url):
                     is_dead_owner = False
                     _log(f"tidy spared tab {url!r} (opener-not-mine, "
                          f"stale claim by dead pid {owner})")
@@ -1515,6 +1633,10 @@ def _tidy_tabs() -> int:
                         # under the wrong cause. Log the real trigger.
                         reason = ("dead-owner" if is_dead_owner
                                   else "spare-blank")
+                        if (is_dead_owner and url not in ("about:blank", "chrome://newtab/")
+                                and _opener_veto(tid, owner, my_pid, None,
+                                                 tabs_map, openers)):
+                            reason += "+opener-link"
                         _log(f"tidy closed {reason} tab {url!r} "
                              f"(owner pid {owner})")
                         live.pop(tid, None)
@@ -1527,6 +1649,9 @@ def _tidy_tabs() -> int:
             # immortal — the Dec 2026 leftover-tabs incident.)
             tabs_map = {pid: tid for pid, tid in tabs_map.items()
                         if tid in live}
+            # v1.4.4: prune opener-links whose child is gone/expired.
+            state["opener_links"] = _prune_opener_links(
+                state.get("opener_links") or {}, set(live))
             state["tabs"] = tabs_map
             state["seen"] = seen
             state["created"] = [i for i in created
@@ -1712,7 +1837,8 @@ def _skip_reason(tid: str, url: str, before_ids: set, pats: list,
                  blank_ids: set, openers: dict | None = None,
                  own_tab: str | None = None,
                  own_tab_ids: set | None = None,
-                 tabs_by_pid: dict | None = None) -> str | None:
+                 tabs_by_pid: dict | None = None,
+                 opener_links: dict | None = None) -> str | None:
     """Pure (v1.3.6 §5.5): why _restore_on_exit leaves a live tab open.
     Mirrors _cleanup_candidates: None means the tab IS a close
     candidate (not skipped)."""
@@ -1731,7 +1857,8 @@ def _skip_reason(tid: str, url: str, before_ids: set, pats: list,
     if _opener_veto(tid, owner, my_pid,
                     own_tab_ids if own_tab_ids is not None
                     else ({own_tab} if own_tab else set()),
-                    tabs_by_pid, openers, tid in blank_ids):
+                    tabs_by_pid, openers, tid in blank_ids,
+                    opener_links, url):
         return "opener-not-mine"
     if owner == my_pid and not clicked and tid not in blank_ids:
         return "own-not-clicked"
@@ -1755,7 +1882,8 @@ def _restore_on_exit() -> dict:
     match, never closes the currently-visible tab, never closes a tab
     owned by a LIVE other process, and never closes the last remaining
     page tab (closing it quits Chrome — clear-tabs.py, 2026-11-14).
-    Every close is logged with URL+title. v1.3.5: re-lists tabs after
+    Every close is logged with URL+title. v1.4.4: a close admitted only
+    by a persisted opener-link is marked "(opener-link)". v1.3.5: re-lists tabs after
     closing and returns the CDP-verified remainder, so a false "done"
     is impossible to report. v1.3.7 (D44 F6): the close loop runs
     CONTENT candidates first, blank/newtab last, so the last-tab
@@ -1809,11 +1937,15 @@ def _restore_on_exit() -> dict:
             openers = _target_openers() if live else None
             own_tab_ids = {own} | set(_PROC.get("created_here") or [])
             own_tab_ids.discard(None)
+            # v1.4.4: persisted opener-links (STATE) + live URLs.
+            links = state.get("opener_links") or {}
+            url_by_tid = {tid: t.get("url", "") for tid, t in live.items()}
             cands = _cleanup_candidates(
                 set(live), before, own, state.get("seen") or {},
                 state.get("tabs") or {}, str(os.getpid()),
                 bool(_PROC.get("clicked")), blanks, visible,
-                openers=openers, own_tab_ids=own_tab_ids)
+                openers=openers, own_tab_ids=own_tab_ids,
+                opener_links=links, url_by_tid=url_by_tid)
             n_pages = len(pages)
             closed_tids = set()
             url_by_tid = {tid: t.get("url", tid) for tid, t in live.items()}
@@ -1835,10 +1967,18 @@ def _restore_on_exit() -> dict:
                     bool(_PROC.get("clicked")), blanks,
                     openers=openers, own_tab=own,
                     own_tab_ids=own_tab_ids,
-                    tabs_by_pid=state.get("tabs") or {})
+                    tabs_by_pid=state.get("tabs") or {},
+                    opener_links=links)
                 if reason:
                     _log(f"exit skip tab {t.get('url', tid)!r} "
                          f"(reason={reason})")
+            # v1.4.4: audit — which closes only happened because a
+            # persisted opener-link overrode the live-opener veto.
+            link_rescued = {tid for tid in cands
+                            if _opener_veto(tid, seen_map.get(tid),
+                                            str(os.getpid()), own_tab_ids,
+                                            state.get("tabs") or {}, openers,
+                                            tid in blanks)}
             # v1.3.7 (D44 F6): close CONTENT tabs first, blank/newtab
             # LAST. The loop below stops at the last page tab ("last
             # page tab spared") — with plain by-tid order a
@@ -1873,7 +2013,8 @@ def _restore_on_exit() -> dict:
                 if _close_target(tid):
                     out["closed"].append(t.get("url", tid))
                     _log(f"exit closed tab {t.get('url', tid)!r} "
-                         f"title={t.get('title', '')[:60]!r}")
+                         f"title={t.get('title', '')[:60]!r}"
+                         + (" (opener-link)" if tid in link_rescued else ""))
                 else:
                     _log(f"exit close FAILED: {t.get('url', tid)!r}")
                 # v1.3.6 (§5.2): record EVERY close attempt, not just
