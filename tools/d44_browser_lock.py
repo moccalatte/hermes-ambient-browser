@@ -28,9 +28,16 @@ only when the holder line belongs to the caller.
 
 Stale rule (D43, kept): a lock is stale when its holder process is
 dead AND the lock is older than the dead-grace (300 s), OR when the
-holder has no pid and the lock is older than 120 min. A live holder
-is NEVER taken over, however old the lock is — a long turn is not a
-stale turn. Every takeover is logged by the caller.
+holder has no pid and the lock is older than 120 min.
+
+Idle rule (Fase 3, 2026-12-12): an MCP holder heartbeats holder.txt
+(mtime = last driving call, see touch()). A live MCP holder whose
+heartbeat is older than idle_stale_s (default 1800 s) is idle, not
+driving, and may be taken over — before this, a live-but-idle
+gateway MCP held the lock forever (12.9 h, Fase 0). Non-MCP holders
+(CLI builders holding by hand) keep the never-yank rule: they have
+no heartbeat, so age proves nothing about their turn. Every
+takeover is logged by the caller.
 
 Fail-closed: if the lock dir cannot be read/written at all (FS error),
 acquire() returns ok=False with reason "lock_unavailable" and the
@@ -52,6 +59,7 @@ from datetime import datetime, timezone
 DEFAULT_LOCK_DIR = "/home/morph/workspace/d44-browser-lock"
 STALE_AGE_S = 7200          # 120 min (D43 protocol)
 DEAD_GRACE_S = 300          # 5 min grace after holder death
+IDLE_STALE_S = 1800         # MCP heartbeat older than this = idle
 PID_RE = re.compile(r"\bpid=(\d+)\b")
 
 
@@ -109,11 +117,15 @@ def holder_pid(holder: str | None) -> int | None:
 
 def is_stale(lock_dir: str, holder: str | None = None,
              stale_age_s: int = STALE_AGE_S,
-             dead_grace_s: int = DEAD_GRACE_S) -> bool:
-    """Stale iff the holder is dead (with grace) or pid-less and old.
+             dead_grace_s: int = DEAD_GRACE_S,
+             idle_stale_s: int = IDLE_STALE_S) -> bool:
+    """Stale iff dead (with grace), pid-less and old, or an MCP
+    holder whose heartbeat (holder.txt mtime) is idle-stale.
 
-    Live holder => never stale. Unreadable holder/age => not stale
-    (fail-closed: the waiter keeps waiting / refuses, never yanks).
+    Unreadable holder/age => not stale (fail-closed: the waiter
+    keeps waiting / refuses, never yanks). A live non-MCP holder is
+    never stale; a live MCP holder with a fresh heartbeat (actively
+    driving) is never stale either.
     """
     holder = holder if holder is not None else _read_holder(lock_dir)
     age = _holder_age_s(lock_dir)
@@ -121,11 +133,15 @@ def is_stale(lock_dir: str, holder: str | None = None,
         return False
     pid = holder_pid(holder)
     if pid is not None:
-        return (not _pid_alive(pid)) and age > dead_grace_s
+        if not _pid_alive(pid):
+            return age > dead_grace_s
+        owner = holder.split(None, 1)[0] if holder.split() else ""
+        return owner == "mcp" and age > idle_stale_s
     return age > stale_age_s
 
 
-def status(lock_dir: str = DEFAULT_LOCK_DIR) -> dict:
+def status(lock_dir: str = DEFAULT_LOCK_DIR,
+           idle_stale_s: int = IDLE_STALE_S) -> dict:
     """Current lock state (never raises)."""
     if not os.path.isdir(lock_dir):
         return {"held": False, "holder": None, "age_s": None,
@@ -134,7 +150,8 @@ def status(lock_dir: str = DEFAULT_LOCK_DIR) -> dict:
     age = _holder_age_s(lock_dir)
     return {"held": True, "holder": holder, "age_s": age,
             "pid": holder_pid(holder),
-            "stale": is_stale(lock_dir, holder)}
+            "stale": is_stale(lock_dir, holder,
+                              idle_stale_s=idle_stale_s)}
 
 
 def _try_takeover(lock_dir: str, owner_line: str) -> bool:
@@ -152,7 +169,8 @@ def _try_takeover(lock_dir: str, owner_line: str) -> bool:
 
 
 def acquire(owner: str, note: str = "", lock_dir: str = DEFAULT_LOCK_DIR,
-            wait_s: float = 0, poll_s: float = 5.0) -> tuple[bool, dict]:
+            wait_s: float = 0, poll_s: float = 5.0,
+            idle_stale_s: int = IDLE_STALE_S) -> tuple[bool, dict]:
     """Acquire the D44 lock for `owner` (e.g. "mcp", "b3").
 
     owner_line written: "<owner> pid=<mypid> <UTC> <note>".
@@ -175,7 +193,7 @@ def acquire(owner: str, note: str = "", lock_dir: str = DEFAULT_LOCK_DIR,
         except Exception as e:
             return False, {"reason": "lock_unavailable", "error": str(e)[:200],
                            "holder": None, "age_s": None, "stale": False}
-        st = status(lock_dir)
+        st = status(lock_dir, idle_stale_s=idle_stale_s)
         if st.get("stale"):
             old = st.get("holder")
             if _try_takeover(lock_dir, owner_line):
@@ -188,13 +206,39 @@ def acquire(owner: str, note: str = "", lock_dir: str = DEFAULT_LOCK_DIR,
         time.sleep(min(poll_s, max(0.1, deadline - time.time())))
 
 
-def release(owner: str, lock_dir: str = DEFAULT_LOCK_DIR) -> tuple[bool, dict]:
+def touch(owner: str, lock_dir: str = DEFAULT_LOCK_DIR,
+          expect_pid: int | None = None) -> bool:
+    """Heartbeat: refresh holder.txt mtime when it is ours.
+
+    Only the holding process may touch — owner token must match and,
+    when expect_pid is given, the holder pid must be that pid (all
+    MCP servers share the owner token "mcp"). Never raises.
+    """
+    try:
+        holder = _read_holder(lock_dir)
+        if not holder:
+            return False
+        first = holder.split(None, 1)[0] if holder.split() else ""
+        if first != owner:
+            return False
+        if expect_pid is not None and holder_pid(holder) != expect_pid:
+            return False
+        os.utime(os.path.join(lock_dir, "holder.txt"), None)
+        return True
+    except Exception:
+        return False
+
+
+def release(owner: str, lock_dir: str = DEFAULT_LOCK_DIR,
+            expect_pid: int | None = None) -> tuple[bool, dict]:
     """Release only when the holder line belongs to `owner`.
 
     Matches on the first token of holder.txt (the owner string) — the
     same check as the D43 protocol ("grep -q '^<builder-id> '").
-    Release is `rm -rf` of the dir. Returns (ok, info).
-    Never raises.
+    When expect_pid is given the holder pid must also match, so a
+    stale MCP process can never release a newer holder's lock (all
+    MCP servers share the owner token "mcp"). Release is `rm -rf`
+    of the dir. Returns (ok, info). Never raises.
     """
     try:
         holder = _read_holder(lock_dir)
@@ -205,6 +249,8 @@ def release(owner: str, lock_dir: str = DEFAULT_LOCK_DIR) -> tuple[bool, dict]:
         first = holder.split(None, 1)[0] if holder.split() else ""
         if first != owner:
             return False, {"reason": "not_mine", "holder": holder}
+        if expect_pid is not None and holder_pid(holder) != expect_pid:
+            return False, {"reason": "not_mine_pid", "holder": holder}
         shutil.rmtree(lock_dir, ignore_errors=True)
         return True, {"holder": holder}
     except Exception as e:
