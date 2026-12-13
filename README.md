@@ -138,7 +138,7 @@ plain Python with no third-party packages — no Node, no npm.
 **The MCP server (`ambient-browser-mcp.py`) — the tools.** It speaks
 MCP over stdio (the standard way Hermes connects helper programs) and
 drives your Chrome through CDP, the Chrome DevTools Protocol — the same
-local control channel developer tools use. It exposes eight tools
+local control channel developer tools use. It exposes twenty-five tools
 (listed below). Every call also tidies tabs: tabs the agent created get
 closed, surplus blank tabs get closed, and your own tabs are never
 touched.
@@ -153,7 +153,7 @@ available as the desktop fallback.
 
 **The plugin (`plugin/`) — included, but not the route.** It contains
 the original eight tools as a Hermes plugin (the MCP server has since
-grown to twenty-one: `browser_list_tabs`, `browser_done`,
+grown to twenty-five: `browser_list_tabs`, `browser_done`,
 `browser_scroll_to_end`, `browser_read_replies`, `browser_locate`,
 `browser_screenshot`, `browser_point`, `browser_human_click`,
 `browser_human_scroll`, `browser_human_type`, `browser_key`,
@@ -400,6 +400,14 @@ Gemini and Google. It needs a running Chrome with CDP on
 `http://127.0.0.1:9222` (or `BROWSER_CDP_URL`) and prints each raw
 result — exit 0 only if all pass.
 
+LinkedIn (v1.5.0) is read-only: `browser_safe_collect` runs a semantic
+SDUI extractor (feed/permalink/profile/search/jobs/connections, DOM
+already rendered only), and labelled clicks for post/comment/share/DM/
+connect/apply on linkedin.com are refused server-side (D40;
+add-connection only when the owner asks separately).
+
+`tests/test_linkedin_150.py` + `tests/test_linkedin_harvest.mjs` cover
+the LinkedIn guard/extractor offline (synthetic fixtures).
 `tests/test_live_enhance.py` drives the v1.2.0 tools live: scroll-to-end
 on a finite page, structured replies on a real X post, locate +
 screenshot, and wall detection (positive on a login page, negative on a

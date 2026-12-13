@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 
-const py = readFileSync(new URL('./ambient-browser-mcp.py', import.meta.url), 'utf8');
+const py = readFileSync(new URL('../ambient-browser-mcp.py', import.meta.url), 'utf8');
 function extract(name) {
   const m = py.match(new RegExp('^' + name + ' = """([\\s\\S]*?)"""', 'm'));
   if (!m) throw new Error('JS block not found: ' + name);

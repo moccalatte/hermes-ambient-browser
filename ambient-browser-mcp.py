@@ -397,7 +397,54 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.4.6"
+VERSION = "1.5.0"
+
+# LinkedIn D40 click guard (v1.5.0, mandate Dre 2026-12-13): LinkedIn is
+# READ-ONLY for Mayo — no post, no comment/reply, no DM, no share/repost,
+# no job apply (apply test held), and add-connection ONLY when Dre asks
+# separately (a NEW tightening 2026-12-13: older skill/platform_rules
+# text allowed add-connection unconditionally; this guard is the strict
+# reading and wins). The server classifies a click by its visible label /
+# aria-label where a label is known (browser_click text, resolved
+# selector label, element at CDP-click point); coordinate-only physical
+# clicks carry no label and cannot be classified here — the mayo-linkedin
+# skill forbids them for these actions. Patterns are anchored to the
+# labels measured live 2026-12-13 (probe: "Invite <name> to connect",
+# "Comment", "Repost", "Send without a note" portal, "Easy Apply").
+_LINKEDIN_BLOCKED_CLICK_PATTERNS = (
+    (r"invite\b.*\bto connect\b|^connect$|add connection|"
+     r"send (without a note|invitation|invite)\b",
+     "add-connection is only allowed when Dre asks separately "
+     "(D40 tightening 2026-12-13)"),
+    (r"^comment$|^reply$|add a comment|write a comment|post comment",
+     "commenting/replying on LinkedIn is forbidden (D40)"),
+    (r"^repost$|^share$|share (post|via|to)\b|send as (a )?message",
+     "share/repost on LinkedIn is forbidden (D40)"),
+    (r"^message$|send (a )?message|message \S",
+     "DM/message on LinkedIn is forbidden (D40)"),
+    (r"start a post|create (a )?post|^post$",
+     "posting on LinkedIn is forbidden (D40)"),
+    (r"easy apply|^apply( now| for)?$|submit application",
+     "job apply is held — LinkedIn jobs are read-only"),
+)
+
+
+def _linkedin_click_block_reason(url: str, label: str) -> str | None:
+    """D40: refuse a labelled LinkedIn click that writes. Pure function."""
+    try:
+        host = urllib.parse.urlparse(url or "").netloc.lower().split(":")[0]
+    except Exception:
+        return None
+    if not (host == "linkedin.com" or host.endswith(".linkedin.com")):
+        return None
+    text = " ".join((label or "").split()).strip().lower()
+    if not text:
+        return None
+    for pat, why in _LINKEDIN_BLOCKED_CLICK_PATTERNS:
+        if re.search(pat, text):
+            return (f"refused: LinkedIn click '{label}' blocked — {why}. "
+                    "LinkedIn scraping is read-only (mayo-linkedin skill)")
+    return None
 
 # D43 (Builder 1, CHECKLIST §9 item 4) — v1.3.3 fixes, all general
 # mechanisms, no per-site hardcoding:
@@ -2304,10 +2351,7 @@ def _page_probe(ws_url):
     except Exception:
         title = ""
     try:
-        count = int(_cdp_eval(
-            ws_url,
-            "document.querySelectorAll('article, div[role=\"article\"]').length",
-            timeout=5.0) or 0)
+        count = int(_cdp_eval(ws_url, _CONTENT_COUNT_JS, timeout=5.0) or 0)
     except Exception:
         count = 0
     try:
@@ -2357,7 +2401,10 @@ _LOGIN_EVIDENCE_JS = """(() => {
     url: location.href,
     readyState: document.readyState,
     articles: document.querySelectorAll('article, div[role="article"]').length,
-    postLinks: document.querySelectorAll('a[href*="/post/"], a[href*="/status/"]').length,
+    postLinks: document.querySelectorAll('a[href*="/post/"], a[href*="/status/"], a[href*="/feed/update/"], a[href*="/jobs/view/"]').length,
+    contentCards: location.hostname.indexOf('linkedin') !== -1
+      ? document.querySelectorAll('[role="listitem"][componentkey^="update-card-focus"], [componentkey^="job-card-component-ref-"], main [role="listitem"], main section').length
+      : 0,
     bodyChars: txt.length,
     hasPasswordInput: !!document.querySelector('input[type="password"]'),
     navLinks: document.querySelectorAll('header a, nav a').length
@@ -2379,6 +2426,7 @@ def _login_evidence(ws_url):
     ev.setdefault("url", "")
     ev.setdefault("articles", 0)
     ev.setdefault("postLinks", 0)
+    ev.setdefault("contentCards", 0)
     ev.setdefault("bodyChars", 0)
     ev.setdefault("hasPasswordInput", False)
     ev.setdefault("navLinks", 0)
@@ -2397,15 +2445,17 @@ def _classify_login(ev):
     try:
         articles = int(ev.get("articles") or 0)
         post_links = int(ev.get("postLinks") or 0)
+        content_cards = int(ev.get("contentCards") or 0)
         body_chars = int(ev.get("bodyChars") or 0)
     except (TypeError, ValueError):
         return "unverified", {"error": "non-numeric evidence"}
     has_pw = bool(ev.get("hasPasswordInput"))
     url = str(ev.get("url") or "")
     login_url = bool(_LOGIN_URL_RE.search(url))
-    content = (articles > 0 or post_links > 0
+    content = (articles > 0 or post_links > 0 or content_cards > 0
                or body_chars >= _CONTENT_BODY_CHARS)
     summary = {"articles": articles, "postLinks": post_links,
+               "contentCards": content_cards,
                "bodyChars": body_chars, "hasPasswordInput": has_pw,
                "loginUrl": login_url, "url": url,
                "title": str(ev.get("title") or "")}
@@ -2500,7 +2550,12 @@ _EXPAND_REPLIES_JS = """(() => {
     'load more', 'view more', 'show replies', 'さらに表示',
     '返信をさらに表示', '返信をもっと見る', 'もっと見る',
     'tampilkan balasan', 'tampilkan balasan lainnya',
-    'lihat balasan lainnya', 'muat lebih banyak'];
+    'lihat balasan lainnya', 'muat lebih banyak',
+    // LinkedIn SDUI (probe 2026-12-13): text expand is "… more",
+    // comment expand "See more comments" / "Load more comments".
+    // Read-only expands only — never Comment/Repost/Connect labels.
+    '… more', 'see more comments', 'load more comments',
+    'lihat komentar lainnya'];
   const btns = [...document.querySelectorAll('button, a, [role="button"]')];
   let clicked = 0;
   let remaining = 0;
@@ -2804,6 +2859,340 @@ _SHOPEE_JS = """(() => {
   return {items: []};
 })()"""
 
+# v1.5.0 (mandate Dre 2026-12-13): LinkedIn extractor, READ-ONLY.
+# Probe live 2026-12-13 (PROBE.md in mayo-build): LinkedIn is SDUI —
+# 0 <article>, every class atomic/hashed, classic selectors
+# (.feed-shared-update-v2, [data-urn], .job-card-container, ...) match
+# NOTHING. The stable anchors are semantic: componentkey, data-testid,
+# role, button aria-labels, href patterns, h2 text. Surfaces: feed +
+# permalink post (+ rendered comments), profile, search results
+# (people/companies/posts/jobs), job cards, connections — only what is
+# already rendered; no clicks, no fetch. Feed cards carry NO permalink
+# and no activity URN (only an opaque card token), so feed items get
+# url='' + card_token and corpus dedupe falls back to content hash;
+# permalink/comments DO expose urn:li:activity/comment ids in
+# componentkey/data-testid. Job cards carry the numeric job id in
+# componentkey (job-card-component-ref-<id>) -> canonical /jobs/view/<id>/.
+_LINKEDIN_JS = """(() => {
+  const path = location.pathname;
+  const items = [];
+  const linesOf = (el) => (el.innerText || '').split('\\n')
+    .map(s => s.trim()).filter(Boolean);
+  const TIME_RE = /^\\d+\\s*(m|h|d|w|mo|yr|menit|jam|hari|minggu|bulan|tahun)\\b/i;
+  const slugOf = (href) => {
+    const m = (href || '').match(/\\/(in|company)\\/([^/?#]+)/);
+    return m ? {kind: m[1], slug: decodeURIComponent(m[2])} : null;
+  };
+  const ariaOf = (el) => (el.getAttribute('aria-label') || '').trim();
+  function authorOf(card) {
+    let name = '';
+    for (const b of card.querySelectorAll('button')) {
+      const m = ariaOf(b).match(/^Open control menu for post by (.+)$/);
+      if (m) { name = m[1].trim(); break; }
+    }
+    const links = [...card.querySelectorAll('a[href*="/in/"], a[href*="/company/"]')];
+    if (!name) {
+      for (const a of links) {
+        const m = ariaOf(a).match(/^View (.+?)['\\u2019]s profile/)
+          || ariaOf(a).match(/^(.+?) Verified Profile/);
+        if (m) { name = m[1].trim(); break; }
+      }
+    }
+    let best = null;
+    for (const a of links) {
+      const t = (a.innerText || '').trim();
+      if (name && (t === name || ariaOf(a).indexOf(name) !== -1)) { best = a; break; }
+      if (!best && t) best = a;
+    }
+    if (!best && links.length) best = links[0];
+    const s = best ? slugOf(best.href) : null;
+    if (!name && best) name = (best.innerText || '').trim().split('\\n')[0] || '';
+    return {name: name, handle: s ? s.slug : '',
+            url: s ? 'https://www.linkedin.com/' + s.kind + '/' + s.slug + '/' : ''};
+  }
+  function postCards(surface) {
+    const cards = [...document.querySelectorAll(
+      '[role="listitem"][componentkey^="update-card-focus"]')];
+    const pageAct = path.match(/urn:li:activity:(\\d+)/);
+    const seenTok = new Set();
+    for (const card of cards) {
+      try {
+        const ck = card.getAttribute('componentkey') || '';
+        const token = ck.replace('update-card-focus', '').split('FeedType')[0];
+        if (token && seenTok.has(token)) continue;
+        if (token) seenTok.add(token);
+        const ls = linesOf(card);
+        const author = authorOf(card);
+        const timeLine = ls.find(l => TIME_RE.test(l)) || '';
+        const promoted = ls.some(l => /^(promoted|sponsored)$/i.test(l));
+        const tb = card.querySelector('[data-testid="expandable-text-box"]');
+        let text = tb ? (tb.innerText || '').trim() : '';
+        if (!text) {
+          const ti = timeLine ? ls.indexOf(timeLine) : 2;
+          text = ls.slice(ti + 1).filter(l =>
+            !/^(follow|comment|repost|promoted|sponsored)$/i.test(l)
+            && !/^\\d[\\d,.]*[KMB]?$/.test(l)).join('\\n').trim();
+        }
+        if (!text && !author.name) continue;
+        let postId = '';
+        const face = card.querySelector(
+          '[data-testid^="ReactionFacepileCollection-urn:li:activity:"]');
+        if (face) {
+          const m = (face.getAttribute('data-testid') || '')
+            .match(/urn:li:activity:(\\d+)/);
+          if (m) postId = m[1];
+        }
+        if (!postId && surface === 'permalink' && pageAct) postId = pageAct[1];
+        const ni = author.name ? ls.indexOf(author.name) : -1;
+        let headline = '';
+        if (ni !== -1 && ls[ni + 1] && !TIME_RE.test(ls[ni + 1])
+            && !/^(1st|2nd|3rd\\+?|promoted|sponsored|follow)$/i.test(ls[ni + 1])) {
+          headline = ls[ni + 1];
+        }
+        const truncated = [...card.querySelectorAll('button')].some(b =>
+          /\\u2026\\s*more|see more|lihat selengkapnya/i.test(
+            (b.innerText || '') + ' ' + ariaOf(b)));
+        items.push({
+          author: author.name, author_name: author.name,
+          author_handle: author.handle, author_url: author.url,
+          headline: headline, text: text.slice(0, 4000),
+          time: timeLine, promoted: promoted,
+          url: postId
+            ? 'https://www.linkedin.com/feed/update/urn:li:activity:' + postId + '/'
+            : '',
+          main: surface === 'permalink', kind: 'post', surface: surface,
+          platform: 'linkedin', post_id: postId, card_token: token,
+          truncated_text: truncated,
+        });
+      } catch (e) {}
+    }
+    return cards.length;
+  }
+  function commentItems() {
+    const roots = [...document.querySelectorAll(
+      '[componentkey^="replaceableComment_urn:li:comment:"]')];
+    for (const root of roots) {
+      try {
+        const ck = root.getAttribute('componentkey') || '';
+        const m = ck.match(/urn:li:comment:\\(activity:(\\d+),(\\d+)\\)/);
+        const tb = root.querySelector('[data-testid="expandable-text-box"]');
+        const text = tb ? (tb.innerText || '').trim() : '';
+        if (!text) continue;
+        let name = '';
+        for (const b of root.querySelectorAll('button')) {
+          const mm = ariaOf(b).match(/options for (.+?)['\\u2019]s comment/);
+          if (mm) { name = mm[1].trim(); break; }
+        }
+        const author = authorOf(root);
+        if (!name) name = author.name;
+        const ls = linesOf(root);
+        items.push({
+          author: name, author_name: name,
+          author_handle: author.handle, author_url: author.url,
+          headline: '', text: text.slice(0, 4000),
+          time: ls.find(l => TIME_RE.test(l)) || '',
+          promoted: false,
+          url: m ? 'https://www.linkedin.com/feed/update/urn:li:activity:'
+            + m[1] + '/' : location.href.split('?')[0],
+          main: false, kind: 'comment', surface: 'permalink',
+          platform: 'linkedin', post_id: m ? m[2] : '',
+          parent_post_id: m ? m[1] : '', card_token: '',
+          truncated_text: false,
+        });
+      } catch (e) {}
+    }
+  }
+  function jobCards(surface) {
+    const cards = [...document.querySelectorAll(
+      '[componentkey^="job-card-component-ref-"]')]
+      .filter(c => (c.innerText || '').trim().length > 20);
+    const seenJob = new Set();
+    for (const card of cards) {
+      try {
+        const ck = card.getAttribute('componentkey') || '';
+        const m = ck.match(/job-card-component-ref-(\\d+)/);
+        if (m && seenJob.has(m[1])) continue;
+        if (m) seenJob.add(m[1]);
+        const ls = linesOf(card);
+        if (!ls.length) continue;
+        const title = ls[0];
+        const company = ls[1] || '';
+        const loc = ls[2] || '';
+        const posted = ls.find(l => /ago|reposted|promoted/i.test(l)) || '';
+        items.push({
+          author: company, author_name: company, author_handle: '',
+          author_url: '', headline: title,
+          text: ls.slice(0, 8).join('\\n').slice(0, 4000),
+          time: posted, promoted: ls.some(l => /^promoted$/i.test(l)),
+          url: m ? 'https://www.linkedin.com/jobs/view/' + m[1] + '/' : '',
+          main: false, kind: 'job', surface: surface,
+          platform: 'linkedin', post_id: m ? m[1] : '',
+          job_id: m ? m[1] : '', company: company, location: loc,
+          card_token: '', truncated_text: false,
+        });
+      } catch (e) {}
+    }
+    return cards.length;
+  }
+  function profileItem() {
+    const pm = path.match(/^\\/in\\/([^/]+)/);
+    if (!pm || pm[1] === 'me') return 0;
+    const slug = decodeURIComponent(pm[1]);
+    const sections = [...document.querySelectorAll('main section')];
+    const secByH2 = (names) => sections.find(s => {
+      const h = s.querySelector('h2');
+      return h && names.indexOf(h.innerText.trim().toLowerCase()) !== -1;
+    });
+    const top = sections.find(s =>
+      s.querySelector('[componentkey*="Topcard"]')) || sections[0];
+    if (!top) return 0;
+    const h2 = top.querySelector('h2');
+    const name = h2 ? h2.innerText.trim() : '';
+    const topLines = linesOf(top);
+    const ni = name ? topLines.indexOf(name) : -1;
+    const headline = ni !== -1 && topLines[ni + 1] ? topLines[ni + 1] : '';
+    const secText = (names) => {
+      const s = secByH2(names);
+      if (!s) return '';
+      const ls = linesOf(s);
+      return ls.slice(1).join('\\n').slice(0, 2000);
+    };
+    const about = secText(['about', 'tentang']);
+    const experience = secText(['experience', 'pengalaman']);
+    const education = secText(['education', 'pendidikan']);
+    const text = [name, headline, about, experience, education]
+      .filter(Boolean).join('\\n').slice(0, 4000);
+    if (!name && !text) return 0;
+    items.push({
+      author: name, author_name: name, author_handle: slug,
+      author_url: 'https://www.linkedin.com/in/' + slug + '/',
+      headline: headline, text: text, time: '', promoted: false,
+      url: 'https://www.linkedin.com/in/' + slug + '/',
+      main: true, kind: 'profile', surface: 'profile',
+      platform: 'linkedin', post_id: '', card_token: '',
+      about: about, experience: experience, education: education,
+      truncated_text: false,
+    });
+    return 1;
+  }
+  function searchItems() {
+    const lis = [...document.querySelectorAll('main [role="listitem"]')]
+      .filter(li => li.querySelector('a[href*="/in/"], a[href*="/company/"]'));
+    for (const li of lis) {
+      try {
+        const ls = linesOf(li);
+        if (!ls.length) continue;
+        const link = li.querySelector('a[href*="/in/"], a[href*="/company/"]');
+        const s = link ? slugOf(link.href) : null;
+        if (!s) continue;
+        const rest = ls.slice(1).filter(l =>
+          !/^(1st|2nd|3rd\\+?)$/.test(l) && !/^invite\\b/i.test(l));
+        items.push({
+          author: ls[0], author_name: ls[0], author_handle: s.slug,
+          author_url: 'https://www.linkedin.com/' + s.kind + '/' + s.slug + '/',
+          headline: rest[0] || '', location: rest[1] || '',
+          text: ls.slice(0, 8).join('\\n').slice(0, 4000),
+          time: '', promoted: false,
+          url: 'https://www.linkedin.com/' + s.kind + '/' + s.slug + '/',
+          main: false, kind: s.kind === 'company' ? 'company' : 'profile',
+          surface: 'search', platform: 'linkedin', post_id: '',
+          card_token: '', truncated_text: false,
+        });
+      } catch (e) {}
+    }
+    return lis.length;
+  }
+  function connectionItems() {
+    const anchors = [...document.querySelectorAll(
+      '[componentkey^="ConnectionCardProfileImage_0-"]')];
+    const seenSlug = new Set();
+    for (const a of anchors) {
+      try {
+        const ck = a.getAttribute('componentkey') || '';
+        const slug = ck.replace('ConnectionCardProfileImage_0-', '');
+        if (!slug || seenSlug.has(slug)) continue;
+        let root = a;
+        for (let i = 0; i < 10 && root; i++) {
+          root = root.parentElement;
+          if (!root) break;
+          const t = (root.innerText || '').trim();
+          if (t.length > 20 && t.length < 800
+              && root.querySelector('a[href*="/messaging/compose/"]')) break;
+        }
+        if (!root) continue;
+        const ls = linesOf(root);
+        if (!ls.length) continue;
+        seenSlug.add(slug);
+        items.push({
+          author: ls[0], author_name: ls[0], author_handle: slug,
+          author_url: 'https://www.linkedin.com/in/' + slug + '/',
+          headline: ls[1] || '', text: ls.slice(0, 6).join('\\n').slice(0, 4000),
+          time: ls.find(l => /connected|terhubung/i.test(l)) || '',
+          promoted: false,
+          url: 'https://www.linkedin.com/in/' + slug + '/',
+          main: false, kind: 'connection', surface: 'connections',
+          platform: 'linkedin', post_id: '', card_token: '',
+          truncated_text: false,
+        });
+      } catch (e) {}
+    }
+    return anchors.length;
+  }
+  let surface = 'other';
+  if (/^\\/feed\\/update\\//.test(path) || /^\\/posts\\//.test(path)) {
+    surface = 'permalink'; postCards(surface); commentItems();
+  } else if (/^\\/in\\//.test(path)) {
+    surface = 'profile'; profileItem();
+  } else if (/^\\/jobs\\//.test(path)) {
+    surface = 'jobs'; jobCards(surface);
+  } else if (/invite-connect\\/connections/.test(path)) {
+    surface = 'connections'; connectionItems();
+  } else if (/^\\/search\\/results\\//.test(path)) {
+    surface = 'search';
+    if (!postCards(surface) && !jobCards(surface)) searchItems();
+  } else if (/^\\/feed\\//.test(path) || path === '/feed') {
+    surface = 'feed'; postCards(surface);
+  } else if (/saved-posts/.test(path)) {
+    surface = 'saved'; postCards(surface);
+  } else {
+    // Unknown LinkedIn surface: harvest whatever rendered cards exist.
+    if (!postCards('other') && !jobCards('other')) searchItems();
+  }
+  return {items: items, surface: surface};
+})()"""
+
+# Content-loaded signal that works on article-less SDUI pages
+# (LinkedIn probe 2026-12-13): feed cards / job cards / search
+# listitems / profile sections count as content, gated to linkedin.com
+# so other platforms keep the plain article count.
+_CONTENT_COUNT_JS = """(() => {
+  let n = document.querySelectorAll('article, div[role="article"]').length;
+  if (location.hostname.indexOf('linkedin') !== -1) {
+    n += document.querySelectorAll(
+      '[role="listitem"][componentkey^="update-card-focus"], '
+      + '[componentkey^="job-card-component-ref-"], '
+      + 'main [role="listitem"], main section').length;
+  }
+  return n;
+})()"""
+
+# Scroll that also moves inner scroll containers (LinkedIn SDUI: <main>
+# scrolls, window.scrollY stays 0 — probe 2026-12-13). Window first,
+# then the largest scrollable element inside main/body.
+_SCROLL_JS = """(() => {
+  window.scrollBy(0, window.innerHeight);
+  let best = null, bestArea = 0;
+  const cands = document.querySelectorAll('main, main *, body > *');
+  for (const el of cands) {
+    if (el.scrollHeight > el.clientHeight + 200 && el.clientHeight > 300) {
+      const area = el.clientHeight * (el.clientWidth || 1);
+      if (area > bestArea) { bestArea = area; best = el; }
+    }
+  }
+  if (best) best.scrollBy(0, best.clientHeight);
+  return best ? 'inner' : 'window';
+})()"""
+
 # JS for browser_locate: find by selector, else by visible text /
 # aria-label (same matching as browser_click), and convert the viewport
 # rect to SCREEN coordinates with the cdp_point.py formula
@@ -2874,12 +3263,24 @@ _LOCATE_JS = """(() => {
 })()"""
 
 # JS for browser_scroll_to_end: one metric snapshot per scroll.
-_SCROLL_METRICS_JS = """({
-  h: document.documentElement.scrollHeight,
-  a: document.querySelectorAll('article, div[role="article"]').length,
-  b: document.body ? document.body.innerText.length : 0,
-  y: window.scrollY, vh: window.innerHeight
-})"""
+_SCROLL_METRICS_JS = """(() => {
+  const main = document.querySelector('main');
+  let n = document.querySelectorAll('article, div[role="article"]').length;
+  if (location.hostname.indexOf('linkedin') !== -1) {
+    n += document.querySelectorAll(
+      '[role="listitem"][componentkey^="update-card-focus"], '
+      + '[componentkey^="job-card-component-ref-"], '
+      + 'main [role="listitem"], main section').length;
+  }
+  return {
+    h: Math.max(document.documentElement.scrollHeight,
+                main ? main.scrollHeight : 0),
+    a: n,
+    b: document.body ? document.body.innerText.length : 0,
+    y: Math.max(window.scrollY, main ? main.scrollTop : 0),
+    vh: window.innerHeight
+  };
+})()"""
 
 
 # ------------------------------------------------------------------- tools
@@ -3133,7 +3534,12 @@ def tool_browser_wait(args: dict) -> dict:
         _tidy_tabs()
         tab = _managed_tab()
         ws_url = tab.get("webSocketDebuggerUrl")
-        expr = f"document.querySelectorAll({json.dumps(selector)}).length"
+        # Default 'article' wait must also succeed on article-less
+        # SDUI pages (LinkedIn renders 0 <article> logged in): count
+        # semantic content cards instead. An explicit non-default
+        # selector is honoured literally.
+        expr = (_CONTENT_COUNT_JS if selector == "article"
+                else f"document.querySelectorAll({json.dumps(selector)}).length")
         deadline = time.time() + timeout
         count = 0
         started = time.time()
@@ -3185,11 +3591,13 @@ def tool_browser_scroll(args: dict) -> dict:
         tab = _managed_tab()
         ws_url = tab.get("webSocketDebuggerUrl")
         for _ in range(times):
-            _cdp_eval(ws_url, "window.scrollBy(0, window.innerHeight)", timeout=5.0)
+            _cdp_eval(ws_url, _SCROLL_JS, timeout=5.0)
             time.sleep(pause)
-        count = _cdp_eval(ws_url, "document.querySelectorAll('article, div[role=\"article\"]').length", timeout=5.0)
+        count = _cdp_eval(ws_url, _CONTENT_COUNT_JS, timeout=5.0)
         body_len = _cdp_eval(ws_url, "document.body ? document.body.innerText.length : 0", timeout=5.0)
-        return _ok(scrolled=times, articles=int(count or 0), body_chars=int(body_len or 0))
+        return _ok(scrolled=times, articles=int(count or 0),
+                   content_count=int(count or 0),
+                   body_chars=int(body_len or 0))
     except Exception as e:
         return _fail(f"browser_scroll: {e}")
 
@@ -3230,7 +3638,7 @@ def tool_browser_scroll_to_end(args: dict) -> dict:
         if prev[0] > 0 and prev[3] + prev[4] >= prev[0] - 2:
             reached_end = True
         while scrolled < max_scrolls and not reached_end:
-            _cdp_eval(ws_url, "window.scrollBy(0, window.innerHeight)",
+            _cdp_eval(ws_url, _SCROLL_JS,
                       timeout=5.0)
             time.sleep(pause)
             scrolled += 1
@@ -3260,7 +3668,7 @@ def tool_browser_click_post(args: dict) -> dict:
         links = _cdp_eval(ws_url, """(() => {
           // Post/video links across platforms: X /status/, Threads /post/,
           // YouTube /watch? + /shorts/, Facebook /posts/, Reddit /comments/.
-          const SEL = 'a[href*="/status/"], a[href*="/post/"], a[href*="/watch?"], a[href*="/shorts/"], a[href*="/posts/"], a[href*="/comments/"]';
+          const SEL = 'a[href*="/status/"], a[href*="/post/"], a[href*="/watch?"], a[href*="/shorts/"], a[href*="/posts/"], a[href*="/comments/"], a[href*="/feed/update/"], a[href*="/jobs/view/"]';
           const arts = [...document.querySelectorAll('article')];
           let links = arts.map(a => {
             const l = a.querySelector(SEL);
@@ -3357,22 +3765,39 @@ def tool_browser_read_replies(args: dict) -> dict:
             last_height = -1
             for _step in range(8):
                 try:
-                    data = _cdp_eval(ws_url, _REPLIES_JS, timeout=10.0) or {}
+                    # LinkedIn SDUI has no <article>/post links for the
+                    # generic pass; use the semantic extractor there.
+                    data = _cdp_eval(
+                        ws_url,
+                        _LINKEDIN_JS if "linkedin.com" in url
+                        else _REPLIES_JS, timeout=10.0) or {}
                 except Exception:
                     data = {}
                 new = 0
                 for it in data.get("items") or []:
-                    key = it.get("url") or (it.get("text") or "")[:120]
+                    key = (it.get("card_token")
+                           or ((it.get("url") or "") + "|"
+                               + str(it.get("post_id") or ""))
+                           if "linkedin.com" in url else it.get("url"))
+                    key = key or (it.get("text") or "")[:120]
                     if not key or key in seen:
                         continue
-                    seen[key] = {
+                    item = {
                         "author": (it.get("author") or "")[:80],
-                        "text": (it.get("text") or "")[:1000],
+                        "text": (it.get("text") or "")[:4000],
                         "time": it.get("time") or "",
                         "url": it.get("url") or "",
                         "main": bool(it.get("main")),
                         "promoted": bool(it.get("promoted")),
                     }
+                    for f in ("author_name", "author_handle", "author_url",
+                              "headline", "kind", "surface", "platform",
+                              "post_id", "parent_post_id", "card_token",
+                              "company", "location", "job_id",
+                              "truncated_text"):
+                        if it.get(f) not in (None, ""):
+                            item[f] = it[f]
+                    seen[key] = item
                     order.append(key)
                     new += 1
                 new_this_round += new
@@ -3393,7 +3818,7 @@ def tool_browser_read_replies(args: dict) -> dict:
                 else:
                     quiet_steps = 0
                 _cdp_eval(ws_url,
-                          "window.scrollBy(0, window.innerHeight)",
+                          _SCROLL_JS,
                           timeout=5.0)
                 scroll_steps += 1
                 time.sleep(1.0)
@@ -3798,6 +4223,11 @@ def tool_browser_click(args: dict) -> dict:
         _tidy_tabs()
         tab = _managed_tab()
         ws_url = tab.get("webSocketDebuggerUrl")
+        li_block = _linkedin_click_block_reason(
+            _cdp_eval(ws_url, "window.location.href", timeout=5.0) or "",
+            text)
+        if li_block:
+            return _fail(li_block)
         res = _click_best_match(ws_url, text)
         if res.get("error"):
             return _fail(f"browser_click: {res['error']}")
@@ -3921,6 +4351,22 @@ def tool_browser_cdp_click(args: dict) -> dict:
             return _ok(dry_run=True, viewport_x=vx, viewport_y=vy,
                        clicks=clicks,
                        note="dry-run: no click dispatched")
+        # D40 LinkedIn guard: classify the element at the point.
+        try:
+            pt_label = _cdp_eval(ws_url, """(() => {
+              const el = document.elementFromPoint(%d, %d);
+              if (!el) return '';
+              const btn = el.closest('button, a, [role="button"]') || el;
+              return (btn.getAttribute('aria-label')
+                      || btn.innerText || '').trim().slice(0, 120);
+            })()""" % (vx, vy), timeout=5.0) or ""
+            li_block = _linkedin_click_block_reason(
+                _cdp_eval(ws_url, "window.location.href", timeout=5.0) or "",
+                pt_label)
+            if li_block:
+                return _fail(li_block)
+        except Exception:
+            pass
         _cdp_click_at(ws_url, vx, vy, clicks)
         _PROC["clicked"] = True  # a click can open a new tab (target=_blank)
         _log(f"cdp click at viewport ({vx}, {vy}) x{clicks}")
@@ -4409,6 +4855,11 @@ def tool_browser_human_click(args: dict) -> dict:
                              "viewport — scroll it into view first, then retry")
             x, y = pt["x"], pt["y"]
             label = pt.get("label", "")
+            li_block = _linkedin_click_block_reason(url, label)
+            if li_block:
+                _human_note("browser_human_click", a, False)
+                _human_ledger("browser_human_click", a, url, False)
+                return _fail(li_block)
         elif isinstance(x, int) and isinstance(y, int):
             w, h = _screen_size()
             if not (0 <= x < w and 0 <= y < h):
@@ -4488,6 +4939,11 @@ def tool_browser_human_type(args: dict) -> dict:
         # Without a hint the focused field is REPORTED so the agent can
         # verify it instead of typing blind.
         field_hint = (a.get("field_hint") or "").strip().lower()
+        li_block = _linkedin_click_block_reason(url, field_hint)
+        if li_block:
+            _human_note("browser_human_type", a, False)
+            _human_ledger("browser_human_type", a, url, False)
+            return _fail(li_block)
         focused = None
         try:
             tab = _managed_tab()
@@ -4664,10 +5120,16 @@ def tool_browser_safe_collect(args: dict) -> dict:
         order: list[str] = []
 
         def harvest() -> int:
-            try:
-                data = _cdp_eval(ws_url, _REPLIES_JS, timeout=10.0) or {}
-            except Exception:
-                return 0
+            # LinkedIn SDUI: the generic pass finds no <article> and
+            # misattributes link-seeded roots; the semantic extractor
+            # below is the only LinkedIn pass.
+            if "linkedin.com" in url:
+                data = {"items": []}
+            else:
+                try:
+                    data = _cdp_eval(ws_url, _REPLIES_JS, timeout=10.0) or {}
+                except Exception:
+                    return 0
             new = 0
             for it in data.get("items") or []:
                 key = it.get("url") or (it.get("text") or "")[:120]
@@ -4769,6 +5231,58 @@ def tool_browser_safe_collect(args: dict) -> dict:
                         new += 1
                 except Exception:
                     pass
+            # v1.5.0 (mandate Dre 2026-12-13): LinkedIn semantic
+            # extractor merge (pattern: FB/Shopee host merge above).
+            # Feed items have no permalink in the DOM: keyed by the
+            # opaque card_token so scroll rounds dedupe; corpus dedupe
+            # then falls back to content hash (url stays ''). Text cap
+            # 4000 (mining cap), not the generic 1000 — LinkedIn posts
+            # are long and were truncated before the corpus.
+            if "linkedin.com" in url:
+                try:
+                    li = _cdp_eval(ws_url, _LINKEDIN_JS, timeout=10.0) or {}
+                    for r in li.get("items") or []:
+                        key = (r.get("card_token")
+                               or ((r.get("url") or "") + "|"
+                                   + str(r.get("post_id") or "")
+                                   + "|" + str(r.get("kind") or "")))
+                        if key.strip("|") == "":
+                            key = (r.get("text") or "")[:120]
+                        if not key or key in seen:
+                            continue
+                        item = {
+                            "author": (r.get("author") or "")[:80],
+                            "author_name": r.get("author_name") or "",
+                            "author_handle": r.get("author_handle") or "",
+                            "author_url": r.get("author_url") or "",
+                            "headline": r.get("headline") or "",
+                            "text": (r.get("text") or "")[:4000],
+                            "time": r.get("time") or "",
+                            "url": r.get("url") or "",
+                            "main": bool(r.get("main")),
+                            "promoted": bool(r.get("promoted")),
+                            "platform": "linkedin",
+                            "kind": r.get("kind") or "post",
+                            "surface": r.get("surface") or "",
+                            "post_id": r.get("post_id") or "",
+                            "parent_post_id": r.get("parent_post_id") or "",
+                            "card_token": r.get("card_token") or "",
+                            "company": r.get("company") or "",
+                            "location": r.get("location") or "",
+                            "job_id": r.get("job_id") or "",
+                            "truncated_text": bool(r.get("truncated_text")),
+                            "provenance": "live-dom",
+                            "page_url": url,
+                            "collected_at": collected_at,
+                        }
+                        for f in ("about", "experience", "education"):
+                            if r.get(f):
+                                item[f] = r[f][:2000]
+                        seen[key] = item
+                        order.append(key)
+                        new += 1
+                except Exception:
+                    pass
             return new
 
         if force_expand:
@@ -4781,7 +5295,7 @@ def tool_browser_safe_collect(args: dict) -> dict:
         for _ in range(scroll_rounds):
             if len(order) >= max_items:
                 break
-            _cdp_eval(ws_url, "window.scrollBy(0, window.innerHeight)",
+            _cdp_eval(ws_url, _SCROLL_JS,
                       timeout=5.0)
             time.sleep(pause)
             if force_expand:
@@ -5150,6 +5664,11 @@ def tool_browser_click_verified(args: dict) -> dict:
         if not selector and not text:
             return _fail("browser_click_verified needs selector or "
                          "text naming the element to click")
+        li_block = _linkedin_click_block_reason(url, text)
+        if li_block:
+            _human_note("browser_click_verified", a, False)
+            _human_ledger("browser_click_verified", a, url, False)
+            return _fail(li_block)
         tab = _managed_tab()
         out = _click_verified_core(
             tab.get("webSocketDebuggerUrl"), selector, text,
@@ -5517,7 +6036,7 @@ TOOLS = [
             "force_expand": {"type": "boolean", "description": "ONLY when safe mode is off: click the page's 'show more' buttons (refused when safe mode is on)"},
         },
         "required": [],
-    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in your own tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. On Facebook each item also carries author_name (the PERSON who posted), group_name / group_slug when it is a group post (empty otherwise — never guessed). On Shopee (v1.3.4, D43) each item is a product card: text = product name, author/author_name = shop name, price_rp/price_text, sold, rating, reviews, shop_badge, url = canonical product URL, image_url. Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, author_name, group_name, group_slug, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
+    }, "SAFE-SCRAPE collect (D41, default ON): collect feed posts / replies ONLY from the live DOM already rendered in your own tab — scroll-only, no clicks, no navigation, every item stamped provenance 'live-dom' + page URL + collected_at. Open the page first with browser_open, then call this (no url argument while safe mode is on — a url argument is REFUSED). Use this (not browser_read) when mining_collect needs DOM-provenance items. On Facebook each item also carries author_name (the PERSON who posted), group_name / group_slug when it is a group post (empty otherwise — never guessed). On LinkedIn (v1.5.0, read-only D40) each item carries kind (post/comment/profile/company/job/connection), surface, author_name/author_handle/headline, post_id when the DOM exposes it (permalink/comments/jobs; feed cards have no permalink — url is '' and card_token is the dedupe key), company/location for jobs, truncated_text when the post text is collapsed. On Shopee (v1.3.4, D43) each item is a product card: text = product name, author/author_name = shop name, price_rp/price_text, sold, rating, reviews, shop_badge, url = canonical product URL, image_url. Arguments: max_items (default 50), scroll_rounds (default 0), pause_s (default 1.5). Returns items (author, author_name, group_name, group_slug, text, time, url, main, promoted, provenance, page_url, collected_at), total_found / returned / truncated / more_remaining, safe_mode, wall."),
     ("browser_safe_mode", tool_browser_safe_mode, {
         "type": "object",
         "properties": {
