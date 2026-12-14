@@ -1,67 +1,72 @@
 #!/usr/bin/env python3
-"""Tutup tab yatim Chrome Dre (CDP :9222) — v2 (R2-5, 2026-12-03).
+"""Close orphan Chrome tabs (CDP :9222) — v2 (R2-5, 2026-12-03).
 
-Perubahan v2 (perbaikan P0 hook clear-tabs — hook pernah menutup tab Dre
-dan tab kerja FB, 2026-12-03 21:20:02 + 21:24:04 WIB):
+What changed in v2 (P0 fix for the clear-tabs hook — the hook once
+closed a user tab and an FB work tab, 2026-12-03 21:20:02 + 21:24:04
+local time):
 
-v1 menutup SEMUA tab page kecuali keep-list (hanya menyisakan 1 tab bila
-semuanya akan tertutup). Itu yang membunuh tab kerja: tab sesi lain dan
-tab Dre tidak bisa dibedakan dari tab yatim. v2 hanya menutup tab yang
-TERBUKTI yatim, dan tidak pernah menutup:
+v1 closed EVERY page tab except the keep-list (leaving 1 tab only
+when all of them would close). That is what killed work tabs:
+another session's tabs and the user's tabs could not be told apart
+from orphans. v2 closes only tabs PROVEN orphaned, and never closes:
 
-1. Tab yang cocok keep-list (~/.config/browser-tools/keep-tabs.txt).
-2. Tab baseline chrome://newtab/ (tab Dre; juga didaftarkan di keep-list).
-3. Tab milik (own-tab) server MCP yang prosesnya MASIH HIDUP — dibaca
-   dari STATE ~/.local/share/browser-tools/ambient-browser-tab.json
-   (tabs{pid: tab} + seen{tab: pid}). Semua server yang hidup dilindungi,
-   bukan hanya satu: beberapa server MCP bisa hidup bersamaan (§3.2).
-4. Tab terakhir yang tersisa (menutupnya membuat Chrome quit — aturan
+1. Tabs matching the keep-list (~/.config/browser-tools/keep-tabs.txt).
+2. The baseline chrome://newtab/ tab (the user's tab; also registered
+   in the keep-list).
+3. Tabs owned (own-tab) by an MCP server whose process is STILL
+   ALIVE — read from STATE
+   ~/.local/share/browser-tools/ambient-browser-tab.json
+   (tabs{pid: tab} + seen{tab: pid}). Every live server is protected,
+   not just one: several MCP servers can be alive at once (§3.2).
+4. The last remaining tab (closing it makes Chrome quit — rule of
    2026-11-14).
-5. Tab yang tidak bisa dibuktikan asalnya (bukan keep-list, bukan
-   own-tab, bukan blank, dan pemiliknya tidak tercatat sudah mati).
-   Tab tanpa atribusi bisa saja tab Dre — JANGAN ditutup. Ini sengaja:
-   pembersihan tab CLI yang tak tercatat jadi TIDAK dilakukan di sini
-   (perlu pencatatan tab oleh driver CLI — follow-up, lihat README).
+5. Tabs whose origin cannot be proven (not keep-list, not own-tab,
+   not blank, and their owner is not recorded dead). An unattributed
+   tab may well be the user's — do NOT close it. This is deliberate:
+   cleanup of unrecorded CLI tabs is NOT done here (it needs tab
+   recording by the CLI driver — follow-up, see README).
 
-Yang BOLEH ditutup (harus memenuhi semuanya):
-- type=page, bukan keep-list, bukan chrome://newtab/;
-- bukan own-tab server yang masih hidup; dan
-- (a) pemiliknya tercatat di STATE (tabs/seen) dan pid pemiliknya
-  SUDAH MATI, ATAU
-  (b) URL-nya about:blank (blank hanya muncul dari jalur agen:
-  /json/new atau _managed_tab MCP; Ctrl+T Dre membuka chrome://newtab/,
-  bukan about:blank);
-- dan sesudah penutupan masih tersisa >= 1 tab page.
+What MAY close (must satisfy all of these):
+- type=page, not keep-list, not chrome://newtab/;
+- not a still-live server's own-tab; and
+- (a) its owner is recorded in STATE (tabs/seen) and the owner pid
+  is ALREADY DEAD, OR
+  (b) its URL is about:blank (blank only appears from the agent path:
+  /json/new or the MCP _managed_tab; the user's Ctrl+T opens
+  chrome://newtab/, not about:blank);
+- and after closing, >= 1 page tab still remains.
 
-Catatan sengaja: created[] saja TANPA pemilik mati TIDAK cukup untuk
-menutup tab non-blank — server pemiliknya bisa masih hidup dan sesinya
-bisa resume (tab itu masuk baseline turn berikut, dan after-hook
-melindunginya). Tab yatim yang catatannya sudah ter-prune dan bukan
-blank tidak ditutup di sini (limitasi yang sama seperti tab CLI).
+Deliberate note: created[] alone WITHOUT a dead owner is NOT enough
+to close a non-blank tab — its owner server may still be alive and
+its session may resume (that tab enters the next turn's baseline,
+and the after-hook protects it). An orphan tab whose record was
+already pruned and that is not blank is not closed here (the same
+limitation as CLI tabs).
 
-v2 MENGHAPUS pembuatan tab blank pengganti (new_blank_tab): v1 membuat
-blank baru dulu tiap kali tab terakhir akan ditutup — dan cron
-chrome-health.sh (tiap 5 menit) memanggil script ini selagi ada marker
-agen <30 menit, sehingga satu blank yatim ditukar blank baru tiap 5
-menit (churn ID about:blank 21:28-21:38, terbukti dari chrome-health.log).
-v2 tidak pernah membuat tab; bila hanya tersisa 1 tab, tidak ada yang
-ditutup.
+v2 REMOVES replacement-blank-tab creation (new_blank_tab): v1 made a
+new blank first every time the last tab would close — and the
+chrome-health.sh cron (every 5 minutes) calls this script while an
+agent marker is <30 minutes old, so one orphan blank was swapped for
+a new blank every 5 minutes (about:blank ID churn 21:28-21:38, proven
+from chrome-health.log). v2 never creates a tab; when only 1 tab
+remains, nothing closes.
 
-Kunci D44: bila kunci dipegang pemilik BUKAN "mcp" (mis. driver CLI
-b3/b6) dan belum stale, script TIDAK menutup apa pun — tab driver CLI
-tidak ada di STATE, jadi tanpa kunci ia bisa salah tertutup. Pemilik
-"mcp" diizinkan (perlindungan own-tab sudah menangani sesi MCP).
---ignore-lock mengabaikan gate ini (pakai manual saja). Bila status
-kunci tak bisa dibaca, TIDAK menutup apa pun (fail-safe).
+D44 lock: when the lock is held by an owner other than "mcp" (e.g. a
+CLI driver) and is not stale, this script closes NOTHING — CLI driver
+tabs are not in STATE, so without the lock they could close by
+mistake. Owner "mcp" is allowed (own-tab protection already handles
+MCP sessions). --ignore-lock ignores this gate (manual use only).
+When the lock status cannot be read, close NOTHING (fail-safe).
 
-Pemakai: hook clear-tabs-before-browser.py (pre_tool_call, tiap turn),
-chrome-health.sh (cron 5 menit), plugin ambient-browser (session_end).
-Semua pemakai mewarisi perlindungan yang sama karena logikanya di sini.
+Callers: the clear-tabs-before-browser.py hook (pre_tool_call, every
+turn), chrome-health.sh (5-minute cron), the ambient-browser plugin
+(session_end). Every caller inherits the same protection because the
+logic lives here.
 
-Fail-safe: CDP tak terjangkau / STATE tak terbaca -> tutup 0 tab,
-cetak peringatan, exit 0 (hook tidak pernah diblokir). Format output
-dipertahankan (baris "  CLOSE <id8> <url>" per tab yang ditutup) agar hook
-yang menghitungnya tetap jalan.
+Fail-safe: CDP unreachable / STATE unreadable -> close 0 tabs, print
+a warning, exit 0 (a hook is never blocked). The output format is
+kept (one "  CLOSE <id8> <url>" line per closed tab) so the hook that
+counts them keeps working.
 """
 import json
 import os
@@ -73,7 +78,7 @@ CDP = "http://127.0.0.1:9222"
 BASE = os.path.expanduser("~/.local/share/browser-tools")
 KEEP_FILE = os.path.expanduser("~/.config/browser-tools/keep-tabs.txt")
 STATE_FILE = os.path.join(BASE, "ambient-browser-tab.json")
-LOCK_DIR = "/home/morph/workspace/d44-browser-lock"
+LOCK_DIR = os.path.expanduser("~/workspace/d44-browser-lock")
 NEWTAB_PREFIX = "chrome://newtab"
 VERSION = "2.5"
 
@@ -112,7 +117,7 @@ def _pid_alive(pid):
 
 
 def _load_json_file(path):
-    """dict/list dari file JSON, atau None bila tak ada / rusak."""
+    """dict/list from a JSON file, or None if missing / corrupt."""
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
@@ -121,13 +126,13 @@ def _load_json_file(path):
 
 
 def _registry():
-    """(own_live, dead_owner) dari STATE.
+    """(own_live, dead_owner) from STATE.
 
-    own_live: tab yang dimiliki proses MCP yang masih hidup.
-    dead_owner: tab yang pemiliknya (pid) sudah mati.
-    None bila STATE tak terbaca (fail-safe: pemanggil tutup 0 tab).
-    HYGIENE created_by_agent TIDAK dipakai untuk menutup: tanpa
-    pemilik, tab non-blank tak bisa dibedakan dari tab Dre.
+    own_live: tabs owned by an MCP process that is still alive.
+    dead_owner: tabs whose owner (pid) is already dead.
+    None when STATE is unreadable (fail-safe: the caller closes 0
+    tabs). HYGIENE created_by_agent is NOT used to close: without an
+    owner, a non-blank tab cannot be told apart from a user tab.
     """
     state = _load_json_file(STATE_FILE)
     if state is None:
@@ -143,39 +148,40 @@ def _registry():
 
 
 def _lock_allows():
-    """(boleh, alasan). Pakai helper D44 yang sama dengan MCP server.
+    """(allowed, reason). Uses the same D44 helper as the MCP server.
 
-    Kunci bebas -> boleh. Dipegang "mcp" -> boleh (own-tab yang
-    melindungi sesi MCP). Dipegang pemilik lain yang belum stale ->
-    JANGAN (tab driver itu tak ada di STATE). Tak terbaca -> JANGAN.
+    Lock free -> allowed. Held by "mcp" -> allowed (own-tab
+    protection covers MCP sessions). Held by another owner that is
+    not stale -> DO NOT (that driver's tabs are not in STATE).
+    Unreadable -> DO NOT.
     """
     try:
-        # H6 (R4-7): d44_browser_lock.py kini di tools/ (BASE/tools).
+        # H6 (R4-7): d44_browser_lock.py now lives in tools/ (BASE/tools).
         sys.path.insert(0, os.path.join(BASE, "tools"))
         sys.path.insert(0, BASE)
         import d44_browser_lock
     except Exception as exc:
-        return False, f"helper kunci tak bisa dimuat ({exc})"
+        return False, f"lock helper cannot be loaded ({exc})"
     try:
         st = d44_browser_lock.status(LOCK_DIR)
     except Exception as exc:
-        return False, f"status kunci gagal dibaca ({exc})"
+        return False, f"lock status cannot be read ({exc})"
     if not st.get("held"):
-        return True, "kunci bebas"
+        return True, "lock free"
     holder = st.get("holder") or ""
     owner = holder.split(None, 1)[0] if holder.split() else "?"
     if owner == "mcp":
-        return True, f"kunci dipegang mcp ({holder[:60]})"
+        return True, f"lock held by mcp ({holder[:60]})"
     if st.get("stale"):
-        return True, f"kunci stale ({holder[:60]})"
-    return False, f"kunci dipegang {holder[:80]}"
+        return True, f"lock stale ({holder[:60]})"
+    return False, f"lock held by {holder[:80]}"
 
 
 def decide(pages, keep_pats, own_live, dead_owner):
-    """Pure: (to_close, kept, spared) dari daftar page CDP.
+    """Pure: (to_close, kept, spared) from the CDP page list.
 
-    pages: list dict {id, url}. kept: list (url, alasan).
-    Aturan: lihat docstring modul. TIDAK PERNAH menutup tab terakhir.
+    pages: list of dicts {id, url}. kept: list of (url, reason).
+    Rules: see the module docstring. NEVER closes the last tab.
     """
     kept, to_close = [], []
     for t in pages:
@@ -186,24 +192,24 @@ def decide(pages, keep_pats, own_live, dead_owner):
         elif url.startswith(NEWTAB_PREFIX):
             kept.append((url, "baseline-newtab"))
         elif tid in own_live:
-            kept.append((url, "own-tab-server-hidup"))
+            kept.append((url, "own-tab-live-server"))
         elif tid in dead_owner:
             to_close.append(t)
         elif url == "about:blank":
             to_close.append(t)
         else:
-            kept.append((url, "tanpa-atribusi (bisa tab Dre)"))
+            kept.append((url, "unattributed (may be a user tab)"))
     spared = None
     if to_close and len(pages) - len(to_close) < 1:
-        # Semua page akan tertutup -> sisakan 1 (tanpa membuat tab baru).
+        # Every page would close -> spare 1 (without making a new tab).
         spared = to_close[0]
         to_close.remove(spared)
-        kept.append((spared.get("url", ""), "spare-tab-terakhir"))
+        kept.append((spared.get("url", ""), "spare-last-tab"))
     return to_close, kept, spared
 
 
 def close_target(tid):
-    # /json/close: coba GET dulu (Chrome lama), lalu PUT bila ditolak
+    # /json/close: try GET first (old Chrome), then PUT if refused
     for method in ("GET", "PUT"):
         req = urllib.request.Request(CDP + "/json/close/" + tid, method=method)
         try:
@@ -222,21 +228,21 @@ def main():
     print(f"clear-tabs v{VERSION}")
     if not ignore_lock:
         allowed, reason = _lock_allows()
-        print(f"kunci D44: {reason}")
+        print(f"D44 lock: {reason}")
         if not allowed:
-            print("ditutup (0): kunci melarang pembersihan")
+            print("closed (0): the lock forbids cleanup")
             return 0
     else:
-        print("kunci D44: DIABAIKAN (--ignore-lock)")
+        print("D44 lock: IGNORED (--ignore-lock)")
     reg = _registry()
     if reg is None:
-        print("PERINGATAN: STATE own-tab tak terbaca — menutup 0 tab (fail-safe)")
+        print("WARNING: own-tab STATE unreadable — closing 0 tabs (fail-safe)")
         return 0
     own_live, dead_owner = reg
     try:
         targets = get("/json/list")
     except Exception as exc:
-        print(f"PERINGATAN: CDP tak terjangkau ({exc}) — menutup 0 tab")
+        print(f"WARNING: CDP unreachable ({exc}) — closing 0 tabs")
         return 0
     pats = keep_patterns()
     pages = [t for t in targets if t.get("type") == "page"]
@@ -246,17 +252,17 @@ def main():
         url = t.get("url", "")
         if not dry:
             if not close_target(t["id"]):
-                print("GAGAL tutup:", url[:80])
+                print("FAILED to close:", url[:80])
                 continue
         closed.append((t["id"][:8], url))
-    print("keep-list pola:", len(pats))
-    print(f"dipertahankan ({len(kept)}):")
+    print("keep-list patterns:", len(pats))
+    print(f"kept ({len(kept)}):")
     for u, why in kept:
         print(f"  KEEP [{why}] {u[:110]}")
     if spared is not None:
-        print("  SPARE tab terakhir (Chrome quit bila ditutup):",
+        print("  SPARE last tab (Chrome quits if closed):",
               (spared.get("url", "") or "")[:110])
-    print(f"ditutup ({len(closed)}):")
+    print(f"closed ({len(closed)}):")
     for tid8, u in closed:
         print("  CLOSE", tid8, u[:110])
     return 0

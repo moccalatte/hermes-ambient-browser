@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check that the Hermes gateway actually registered the MCP tools this
-server file serves (Ronde 5, R5-A2).
+server file serves (Round 5, R5-A2).
 
 Background (proven live 2026-12-04): the gateway registers an MCP
 server's tool list ONCE, at gateway start, and a stdio-server respawn

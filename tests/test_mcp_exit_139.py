@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser MCP v1.3.9 (Ronde 2 R2-13 — exit-path
+"""Unit tests for ambient-browser MCP v1.3.9 (Round 2 R2-13 — exit-path
 P0 fix: the v1.3.5 rule "close any unattributed post-snapshot
 background tab" killed Dre's tabs at exit, proven live 2026-12-03).
 

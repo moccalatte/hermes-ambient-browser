@@ -30,11 +30,11 @@ Stale rule (D43, kept): a lock is stale when its holder process is
 dead AND the lock is older than the dead-grace (300 s), OR when the
 holder has no pid and the lock is older than 120 min.
 
-Idle rule (Fase 3, 2026-12-12): an MCP holder heartbeats holder.txt
+Idle rule (Phase 3, 2026-12-12): an MCP holder heartbeats holder.txt
 (mtime = last driving call, see touch()). A live MCP holder whose
 heartbeat is older than idle_stale_s (default 1800 s) is idle, not
 driving, and may be taken over — before this, a live-but-idle
-gateway MCP held the lock forever (12.9 h, Fase 0). Non-MCP holders
+gateway MCP held the lock forever (12.9 h, Phase 0). Non-MCP holders
 (CLI builders holding by hand) keep the never-yank rule: they have
 no heartbeat, so age proves nothing about their turn. Every
 takeover is logged by the caller.

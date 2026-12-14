@@ -504,7 +504,7 @@ check("safe_collect OFF + url -> navigates + collects",
       and "OFF" in r.get("provenance_note", ""))
 m.SAFE_MODE = True  # restore default for the rest of the suite
 
-# v1.3.1 (Ronde 2, D41): on Facebook, safe_collect merges group
+# v1.3.1 (Round 2, D41): on Facebook, safe_collect merges group
 # attribution — author becomes the PERSON, group_name/group_slug ride
 # along; non-group posts stay empty (never guessed).
 FB_ITEMS = {"items": [

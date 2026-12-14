@@ -1,40 +1,39 @@
 #!/usr/bin/env python3
-"""chrome-reap-orphans.py — auto-reap renderer Chrome yatim (Fase
-Perbaikan W-D butir 25, MCP 1.4.4 era).
+"""chrome-reap-orphans.py — auto-reap orphan Chrome renderers (Fix
+Phase W-D item 25, MCP 1.4.4 era).
 
-MASALAH (R13-D6, masih berlaku): tidak ada peta tab CDP <-> PID
-renderer. Target.getTargets di Chrome 145 TIDAK punya field
-processId (terbukti probe 2026-12-07: keys = attached,
-browserContextId, canAccessOpener, parentFrameId, targetId, title,
-type, url); cmdline renderer TIDAK memuat origin/URL (hanya
---renderer-client-id); SystemInfo.getProcessInfo memberi daftar
-PID renderer tapi tanpa kaitan ke tab. Karena itu reap per-PID
-TIDAK BOLEH ditebak dari umur / ukuran / CPU saja: sebuah renderer
-tua + idle bisa jadi spare Chrome yang baru dipakai tab baru, atau
-renderer tab Dre yang sedang di-background-kan.
+PROBLEM (R13-D6, still in force): there is no CDP tab <-> renderer
+PID map. Target.getTargets in Chrome 145 has NO processId field
+(proven by probe 2026-12-07: keys = attached, browserContextId,
+canAccessOpener, parentFrameId, targetId, title, type, url); the
+renderer cmdline carries NO origin/URL (only --renderer-client-id);
+SystemInfo.getProcessInfo lists renderer PIDs but with no link to a
+tab. So per-PID reaping must NOT be guessed from age / size / CPU
+alone: an old + idle renderer can be a spare Chrome just assigned to
+a new tab, or the renderer of a user tab that is backgrounded.
 
-DESAIN (dua lapis, fail-closed):
-  Lapis 1 --check (AMAN, tanpa bunuh apa pun): sensus CDP /json/list
-    vs SystemInfo.getProcessInfo vs ps by-role. Bila jumlah renderer
-    halaman melebihi (frame + 1 spare) -> verdict "surplus-unmapped":
-    LAPORKAN saja, jangan sebut PID kandidat (tanpa peta, PID mana
-    pun bisa jadi tab hidup).
-  Lapis 2 --reap (HANYA dengan peta): peta renderer->tab dari
-    chrome://process-internals (mode --probe, tab milik script
-    sendiri, ditutup lagi) atau --map-file. Reap HANYA bila peta
-    LENGKAP (tidak ada renderer "unknown") dan kandidat lolos semua
-    gate: type renderer di sysinfo DAN ps (bukan extension-process),
-    tidak ada di peta live/spare, umur >600 dtk. Tanpa peta lengkap
-    -> MENOLAK (exit 3). Default dry-run; --confirm baru SIGTERM,
-    lalu verifikasi PID hilang.
+DESIGN (two layers, fail-closed):
+  Layer 1 --check (SAFE, kills nothing): census CDP /json/list vs
+    SystemInfo.getProcessInfo vs ps by-role. When the page-renderer
+    count exceeds (frames + 1 spare) -> verdict "surplus-unmapped":
+    REPORT only, name no candidate PID (without a map, any PID could
+    be a live tab).
+  Layer 2 --reap (ONLY with a map): a renderer->tab map from
+    chrome://process-internals (--probe mode, the script's own tab,
+    closed again) or --map-file. Reap ONLY when the map is COMPLETE
+    (no "unknown" renderer) and the candidate passes every gate:
+    type renderer in sysinfo AND ps (not extension-process), absent
+    from the live/spare map, age >600 s. Without a complete map ->
+    REFUSE (exit 3). Dry-run by default; --confirm is what SIGTERMs,
+    then verifies the PID is gone.
 
-Penempatan yang dipilih: cron per-jam mode --check dulu (observasi
-+ log; tanpa kill), --reap hanya sesudah peta process-internals
-tervalidasi live di Fase 2. Bukan hook post_tool_call: hook tidak
-punya peta itu, dan kill yang salah sasaran di tengah turn agen
-bisa mematikan tab Dre. JANGAN PERNAH reap: main browser
-(--remote-debugging-port), extension-process (scraper!), GPU /
-utility / network / storage / audio, atau page terakhir.
+Chosen placement: an hourly cron in --check mode first (observe +
+log; no kill), --reap only after the process-internals map is
+validated live in Phase 2. Not a post_tool_call hook: a hook has no
+such map, and a wrongly-targeted kill mid agent-turn can kill a user
+tab. NEVER reap: the main browser (--remote-debugging-port),
+extension-process (the scraper!), GPU / utility / network / storage
+/ audio, or the last page.
 
 Run: python3 scripts/chrome-reap-orphans.py --check
      python3 scripts/chrome-reap-orphans.py --reap --map-file map.json [--confirm]
@@ -295,12 +294,12 @@ def fetch_census():
 
 
 def probe_map():
-    """EXPERIMENTAL (validasi Fase 2): baca peta renderer<->tab dari
-    chrome://process-internals di tab milik script sendiri (dibuat
-    lalu ditutup lagi). Mengembalikan {"live", "spare", "unknown",
-    "raw_text", "strategies"}. Bila DOM tidak memberi baris
-    (pid, url) yang eksplisit, semua renderer masuk "unknown" dan
-    --reap MENOLAK — tidak pernah menebak."""
+    """EXPERIMENTAL (Phase 2 validation): read the renderer<->tab map
+    from chrome://process-internals in the script's own tab (created,
+    then closed again). Returns {"live", "spare", "unknown",
+    "raw_text", "strategies"}. When the DOM yields no explicit
+    (pid, url) rows, every renderer lands in "unknown" and --reap
+    REFUSES — it never guesses."""
     result = {"live": {}, "spare": [], "unknown": [], "raw_text": "",
               "strategies": []}
     try:
@@ -310,7 +309,7 @@ def probe_map():
         result["unknown"] = renderers
         version = _get_json("/json/version")
         ws_url = version["webSocketDebuggerUrl"]
-        # Buka tab probe sendiri via /json/new, navigasi, baca, tutup.
+        # Open its own probe tab via /json/new, navigate, read, close.
         with urllib.request.urlopen(
                 CDP + "/json/new?chrome://process-internals/",
                 timeout=10) as r:
@@ -324,7 +323,7 @@ def probe_map():
                 tab_ws, "document.body ? document.body.innerText : ''",
                 timeout=10.0) or ""
             result["raw_text"] = text[:2000]
-            # Strategi 1: baris tabel (tr > td) berisi angka pid + URL.
+            # Strategy 1: table rows (tr > td) holding a pid number + URL.
             rows = _cdp_eval(
                 tab_ws,
                 """[...document.querySelectorAll('tr')].map(tr =>

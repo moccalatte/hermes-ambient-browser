@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/mcp_registration_check.py (Ronde 5, R5-A2).
+"""Unit tests for scripts/mcp_registration_check.py (Round 5, R5-A2).
 
 Stdlib unittest only, no Chrome, no network, no gateway:
   - compare(): the exact Dec-4 case (live 23 tools incl.

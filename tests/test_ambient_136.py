@@ -57,7 +57,7 @@ def _load_real_lock():
         return d44_browser_lock
     except ImportError:
         pass
-    # H6 (R4-7): modul kini di tools/; kandidat lama dipertahankan.
+    # H6 (R4-7): the module now lives in tools/; old candidates kept.
     for cand in (FIXES / "tools" / "d44_browser_lock.py",
                  FIXES / "d44_browser_lock.py"):
         if cand.is_file():

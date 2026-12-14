@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser MCP v1.4.0 (Ronde 3 R3-5 — mid-turn
+"""Unit tests for ambient-browser MCP v1.4.0 (Round 3 R3-5 — mid-turn
 discriminator: a tab Dre opens MID-turn while the agent is clicking
 must never be claimed or closed).
 

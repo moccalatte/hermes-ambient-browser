@@ -306,7 +306,7 @@ re-lists/re-registers tools. Killing the child alone only restarts the
 transport; a tool added after gateway start stays invisible to agents
 (and to `tool_search`, which reads the same registry) until the gateway
 re-discovers the server — gateway restart / reconcile. That exact gap
-cost Ronde 4 three vague runs: `browser_cdp_click` (v1.4.1) smoked
+cost Round 4 three vague runs: `browser_cdp_click` (v1.4.1) smoked
 PASS on a fresh spawn while the gateway registry still served the
 22 pre-deploy tools.
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser MCP v1.4.3 (Ronde 6 R6-6 §5.5 —
+"""Unit tests for ambient-browser MCP v1.4.3 (Round 6 R6-6 §5.5 —
 browser_cdp_click: trusted CDP Input.dispatchMouseEvent at viewport
 coordinates, proven live by R3-1: X caret menu + Threads ... menu
 open first try, X 2/2 hidden, Threads 1/1 hidden).
@@ -136,7 +136,7 @@ class TestToolValidation(CdpClickTestBase):
         self.assertIn("SCREEN", out["error"])
 
     def test_screen_values_as_viewport_are_accepted(self):
-        # M3 (R6-6, Ronde 6): the server CANNOT tell screen from
+        # M3 (R6-6, Round 6): the server CANNOT tell screen from
         # viewport values — it only bounds-checks numbers. In-bounds
         # screen coordinates passed as viewport_x/viewport_y dispatch
         # (and click the wrong point). The ONLY defense is the agent

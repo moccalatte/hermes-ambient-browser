@@ -1,117 +1,125 @@
 #!/usr/bin/env python3
-"""Hermes hook: penegak "SESUDAH" tab browser untuk profil Mayo (D44-tab-close).
+"""Hermes hook: browser-tab "AFTER" enforcer for the Mayo profile
+(D44-tab-close).
 
-Menutup tab milik agen walau agen tidak pernah memanggil browser_done,
-walau turn berakhir karena timeout/kill graceful — sejauh lapisan hook
-bisa mengamati. Tidak bergantung pada agen, tidak bergantung pada proses
-server MCP (yang live-nya SATU untuk semua sesi, D43).
+Closes the agent's tabs even when the agent never calls browser_done,
+even when the turn ends by timeout / graceful kill — as far as the
+hook layer can observe. Depends on neither the agent nor the MCP
+server process (whose live instance is ONE for all sessions, D43).
 
-Event (registrasi di config.yaml Mayo + allowlist Mayo, fase 2):
+Events (registered in the Mayo config.yaml + Mayo allowlist, phase 2):
 - post_tool_call, matcher mcp__ambient_browser__browser_done
-  (verifikasi klaim closed[] dari browser_done terhadap CDP live,
-  lalu tutup sisa tab agen yang lolos).
-- on_session_end (tanpa matcher — matcher hanya berlaku untuk event
-  tool): tutup sisa tab agen di akhir tiap turn.
+  (verify browser_done's closed[] claim against live CDP, then close
+  any leftover agent tabs that slipped through).
+- on_session_end (no matcher — matchers only apply to tool events):
+  close leftover agent tabs at the end of every turn.
 
-Cara kerja (diff-close terhadap snapshot hook SEBELUM):
-- Hook SEBELUM (clear-tabs-before-browser.py, pre_tool_call) menulis
-  snapshot tab per turn ke ~/.local/share/browser-tools/hook-snapshots/
-  <session_id>__<turn_id>.json SEBELUM membersihkan. Hook ini membaca
-  snapshot itu sebagai baseline: tab live yang TIDAK ada di baseline
-  adalah tab yang muncul selama turn agen -> kandidat tutup.
-- R5-A1 (P0, 2026-12-04): kandidat TIDAK lagi ditutup mentah-mentah.
-  Ronde 4 membuktikan diff-close mentah membunuh tab lintas sesi:
-  sesi local-70890b... (R4-3b inv 1) menutup tab 'https://x.com/home'
-  milik sesi lain (R4-2b, pid 440752) pada 04:01:08Z + 04:03:39Z —
-  asumsi R3-5 §7.3 ("vektor klaim-basi mengering sendiri") TERBUKTI
-  SALAH untuk hook ini. Sekarang tiap kandidat harus TERATRIBUSI ke
-  pemilik agen yang MATI sebelum ditutup, lewat dua sinyal yang sama
-  dengan diskriminator MCP v1.4.0 (R3-5):
-  (a) openerId via CDP Target.getTargets (websocket stdlib, pola yang
-      sama dengan ambient-browser-mcp.py _target_openers dan
+How it works (diff-close against the BEFORE hook's snapshot):
+- The BEFORE hook (clear-tabs-before-browser.py, pre_tool_call) writes
+  a per-turn tab snapshot to
+  ~/.local/share/browser-tools/hook-snapshots/
+  <session_id>__<turn_id>.json BEFORE cleaning up. This hook reads
+  that snapshot as the baseline: a live tab NOT in the baseline is a
+  tab that appeared during the agent's turn -> a close candidate.
+- R5-A1 (P0, 2026-12-04): candidates are NO LONGER closed blindly.
+  Round 4 proved raw diff-close kills tabs across sessions: one
+  session closed another session's 'https://x.com/home' tab —
+  assumption R3-5 §7.3 ("the stale-claim vector dries up on its own")
+  proved WRONG for this hook. Now every candidate must be ATTRIBUTED
+  to a DEAD agent owner before it closes, via the same two signals
+  as the MCP v1.4.0 discriminator (R3-5):
+  (a) openerId via CDP Target.getTargets (stdlib websocket, the same
+      pattern as ambient-browser-mcp.py _target_openers and
       browser-tab-cleanup-hook.py _WS);
-  (b) registry MCP di STATE ambient-browser-tab.json (tabs{pid: own tab},
-      seen{tid: pid}, created[]) + hygiene created_by_agent.
-  Aturan (decide_closes, murni + teruji): tutup HANYA own tab yang
-  pemilik pid-nya mati, anak-klik dari own tab yang pemiliknya mati,
-  atau tab created[] tanpa rekaman pid yang openernya None. Semua yang
-  lain SPARE: own tab / anak-klik / klaim seen{} milik proses yang
-  MASIH HIDUP, tab yang openernya bukan own tab agen, dan tab tanpa
-  atribusi apa pun (opener None + tanpa rekaman STATE). Arah gagal:
-  leak, never kill — sama seperti R3-5.
-- TIDAK PERNAH menutup: tab di baseline, tab yang cocok keep-list
-  ~/.config/browser-tools/keep-tabs.txt, tab page TERAKHIR (menutupnya
-  membuat Chrome quit — aturan 2026-11-14).
-- Bila tidak ada snapshot untuk (session, turn) ini -> NO-OP + log.
-  Alasan: tanpa baseline hook tidak bisa membedakan tab agen dari tab
-  Dre. (Fallback ke file hygiene MCP TIDAK dipakai: file itu stale
-  menurut notes-d43.md §12 dan ditulis ulang tiap proses MCP.)
-- Bila sinyal opener tak terbaca (Target.getTargets gagal) -> mode
-  degraded: hanya own tab rekaman-STATE yang pemiliknya mati yang
-  boleh tutup; sisanya spare + log. Bila STATE/hygiene tak terbaca ->
-  tidak ada yang ditutup (atribusi tak diketahui = jangan bunuh).
-- Verifikasi: sesudah menutup, baca /json/list lagi; yang masih hidup
-  dilaporkan sebagai still_open (bukan klaim sukses).
+  (b) the MCP registry in STATE ambient-browser-tab.json
+      (tabs{pid: own tab}, seen{tid: pid}, created[]) + hygiene
+      created_by_agent.
+  Rule (decide_closes, pure + tested): close ONLY an own tab whose
+  owner pid is dead, a click-child of an own tab whose owner is
+  dead, or a created[] tab with no pid record whose opener is None.
+  Everything else is SPARED: own tabs / click-children / seen{}
+  claims of a process that is STILL ALIVE, tabs whose opener is not
+  an agent own tab, and tabs with no attribution at all (opener None
+  + no STATE record). Failure direction: leak, never kill — same as
+  R3-5.
+- NEVER closes: baseline tabs, tabs matching the keep-list
+  ~/.config/browser-tools/keep-tabs.txt, the LAST page tab (closing
+  it makes Chrome quit — rule of 2026-11-14).
+- If there is no snapshot for this (session, turn) -> NO-OP + log.
+  Reason: without a baseline the hook cannot tell agent tabs from
+  the user's tabs. (No fallback to the MCP hygiene file: that file
+  is stale per notes-d43.md §12 and is rewritten by every MCP
+  process.)
+- If the opener signal is unreadable (Target.getTargets fails) ->
+  degraded mode: only STATE-recorded own tabs with a dead owner may
+  close; the rest are spared + logged. If STATE/hygiene is
+  unreadable -> nothing closes (unknown attribution = do not kill).
+- Verification: after closing, re-read /json/list; anything still
+  alive is reported as still_open (not a success claim).
 
-Batas jujur (bukan kegagalan implementasi — batas lapisan hook):
-- SIGKILL pada worker (kill -9 / timeout yang membunuh proses) tidak
-  bisa diamati hook in-process apa pun: on_session_end hanya fire pada
-  akhir turn yang graceful + jalur shutdown. Sisa dari kasus itu
-  ditangkap turn browser BERIKUTNYA oleh hook SEBELUM (tutup non-keep)
-  + oleh exit diff-close / orphan sweep MCP v1.3.5.
-- Tab yang dibuka DARI tab agen oleh apa pun selain klik agen (mis.
-  Dre mengklik link di DALAM tab agen — yang tidak pernah ia lakukan;
-  tab itu eksklusif sesi) tak bisa dibedakan dari klik agen — batas
-  yang sama dengan diskriminator MCP v1.4.0 (R3-5 §2 header).
-- Dua sesi yang memakai SATU proses server MCP yang sama berbagi satu
-  own tab: hook tidak bisa membedakan anak-klik sesi A dari sesi B di
-  dalam server itu (keduanya opener == own tab yang sama). Yang hook
-  jamin: tidak pernah menutup tab milik proses yang MASIH HIDUP, dan
-  tidak pernah menutup tab tanpa atribusi. Sisa yatim dari server yang
-  sudah mati ditutup sebagai orphan (tugas backstop hook ini).
-- openerId hanya bermakna selama tab pembuka MASIH HIDUP (terbukti
-  live R5-A1 2026-12-04 07:44Z: anak-klik yang tab pembukanya sudah
-  ditutup cron melaporkan openerId None — anak itu menjadi
-  unattributed dan di-spare). Jadi aturan opener-orphan hanya jalan
-  bila own tab pemilik-mati itu masih terbuka saat hook membaca
-  Target.getTargets; bila sudah tertutup duluan (oleh cron / MCP),
-  anaknya bocor (leak) — bukan dibunuh. Ini batas sinyal Chrome,
-  bukan batas hook: MCP _opener_veto punya sifat yang sama.
-- v1.2 (Fase Perbaikan W-D butir 23, 2026-12-07): batas di atas
-  DITUTUP untuk jendela sesi yang sama — MCP v1.4.4 kini merekam
-  tautan opener→anak yang TERBUKTI (opener == own tab saat
-  _tidy_tabs mengklaim) ke STATE "opener_links", dan hook ini
-  membaca tautan itu sebagai bukti pengganti sinyal live: aturan
-  baru "opener-orphan-link" menutup anak-klik bila tautannya
-  menyebut own tab milik pid yang MATI, URL tab masih sama seperti
-  saat tautan dicatat (tab yang sudah dinavigasi ulang mungkin
-  tab Dre sekarang), dan tautan berumur <24 jam. Tanpa tautan,
-  URL berubah, atau tautan kedaluwarsa -> tetap spare (leak).
-  Tautan TIDAK menembus baseline: anak yang sudah masuk snapshot
-  sesi berikutnya tetap milik sesi itu (aturan Dre) — jendela
-  tautan adalah sesi yang sama, sesudah pembukanya mati duluan.
+Honest limits (not implementation failures — hook-layer limits):
+- SIGKILL on the worker (kill -9 / a timeout that kills the process)
+  cannot be observed by any in-process hook: on_session_end only
+  fires on a graceful turn end + the shutdown path. Leftovers from
+  that case are caught by the NEXT browser turn's BEFORE hook (close
+  non-keep) + the MCP v1.3.5 exit diff-close / orphan sweep.
+- A tab opened FROM an agent tab by anything other than an agent
+  click (e.g. the user clicking a link INSIDE the agent tab — which
+  they never do; that tab is exclusive to the session) cannot be
+  told apart from an agent click — the same limit as the MCP v1.4.0
+  discriminator (R3-5 §2 header).
+- Two sessions sharing ONE MCP server process share one own tab: the
+  hook cannot tell session A's click-children from session B's
+  inside that server (both have opener == the same own tab). What
+  the hook guarantees: it never closes a tab owned by a process that
+  is STILL ALIVE, and never closes an unattributed tab. Orphans left
+  by a dead server close as orphans (this hook's backstop job).
+- openerId only means something while the opener tab is STILL ALIVE
+  (proven live R5-A1 2026-12-04 07:44Z: a click-child whose opener
+  tab had already been closed by cron reported openerId None — that
+  child became unattributed and was spared). So the opener-orphan
+  rule only runs while the dead owner's own tab is still open when
+  the hook reads Target.getTargets; if it closed first (via cron /
+  MCP), the child leaks — it is not killed. This is a Chrome-signal
+  limit, not a hook limit: the MCP _opener_veto has the same
+  property.
+- v1.2 (Fix Phase W-D item 23, 2026-12-07): the limit above is
+  CLOSED for the same-session window — MCP v1.4.4 now records proven
+  opener->child links (opener == own tab when _tidy_tabs claims) in
+  STATE "opener_links", and this hook reads those links as substitute
+  evidence for the live signal: the new "opener-orphan-link" rule
+  closes a click-child when its link names an own tab owned by a
+  DEAD pid, the tab URL is still the same as when the link was
+  recorded (a re-navigated tab may be the user's now), and the link
+  is <24 hours old. No link, changed URL, or expired link -> still
+  spared (leak). Links do NOT cross the baseline: a child already in
+  the next session's snapshot stays that session's (the user's rule)
+  — the link window is the same session, after its opener died
+  first.
 
-Fail-open: semua error ditelan, selalu exit 0, stdout selalu JSON "{}".
-Mode test: session_id diawali "test-" (dipakai `hermes hooks test`)
--> dry-run saja: hitung + log, tidak menutup apa pun, tidak menulis
-flag klaim.
+Fail-open: every error is swallowed, always exit 0, stdout always
+JSON "{}".
+Test mode: session_id starting with "test-" (used by
+`hermes hooks test`) -> dry-run only: count + log, close nothing,
+write no claim flag.
 
-Log audit: ~/.local/share/browser-tools/hook-tab-after.log
-Flag klaim (dibaca mayo-tab-claim-guard.py, pre_llm_call):
+Audit log: ~/.local/share/browser-tools/hook-tab-after.log
+Claim flag (read by mayo-tab-claim-guard.py, pre_llm_call):
   ~/.local/share/browser-tools/claim-flags/<session_id>.json
-Baris tutup/ringkasan diakhiri "hook=v1.1" supaya dari log saja
-terlihat kode baru sudah aktif (pola clear-tabs-before-browser v2.5).
+Close/summary lines end with "hook=v1.1" so the log alone shows the
+new code is active (the clear-tabs-before-browser v2.5 pattern).
 
-M2 (Perbaikan Lanjutan B2f — KANDIDAT, belum deploy): sesudah diff-close,
-event on_session_end juga menjalankan catch-up guard klaim
-(_run_claim_catchup -> mayo-tab-claim-guard.catchup_check): menilai ulang
-klaim umum atas pesan asisten terakhir dari state.db (mode=ro), untuk
-turn yang post_llm_call-nya hilang (anomali B2e: on_session_end terbukti
-fire saat post_llm_call hilang). Guard TIDAK didaftarkan sendiri untuk
-on_session_end — sengaja menumpang event ini yang sudah terdaftar +
-terbukti fire, supaya M2 tidak punya permukaan gagal-diam baru. Bila
-file guard tak ada / gagal dimuat, catch-up dilewati (fail-open) dan
-diff-close tetap jalan.
+M2 (Follow-up Fixes B2f — CANDIDATE, not deployed): after diff-close,
+the on_session_end event also runs the claim-guard catch-up
+(_run_claim_catchup -> mayo-tab-claim-guard.catchup_check): it
+re-judges general claims over the last assistant message from
+state.db (mode=ro), for turns whose post_llm_call went missing
+(anomaly B2e: on_session_end was proven to fire when post_llm_call
+was missing). The guard is NOT registered for on_session_end itself
+— it deliberately rides this already-registered, proven-to-fire
+event so M2 gains no new silent-failure surface. If the guard file
+is missing / fails to load, the catch-up is skipped (fail-open) and
+diff-close still runs.
 """
 import base64
 import hashlib
@@ -161,12 +169,13 @@ def safe_id(s: str) -> str:
 
 
 def turn_key(session: str, turn: str) -> str:
-    """Kunci snapshot per (sesi, turn) — SAMA dengan clear-tabs-before-browser.py
-    (D44-F3). turn_id Hermes "{session}:{task}:{rand8}" (~150 karakter)
-    terpotong safe_id() 120 karakter sehingga semua turn satu sesi
-    bertabrakan; hash SHA-1 12 hex dari turn utuh menjaga perbedaan antar
-    turn, turn yang sama -> kunci yang sama. WAJIB identik dengan rumus
-    hook SEBELUM, atau snapshot baseline tidak ketemu."""
+    """Snapshot key per (session, turn) — the SAME as
+    clear-tabs-before-browser.py (D44-F3). A Hermes turn_id
+    "{session}:{task}:{rand8}" (~150 chars) is truncated by safe_id()
+    to 120 chars, so every turn of one session would collide; a
+    12-hex SHA-1 hash of the whole turn keeps turns apart, and the
+    same turn -> the same key. MUST stay identical to the BEFORE
+    hook's formula, or the baseline snapshot is never found."""
     t = turn or "noturn"
     digest = hashlib.sha1(t.encode("utf-8")).hexdigest()[:12]
     return f"{safe_id(session)}__{safe_id(t)[:60]}-{digest}"
@@ -190,7 +199,7 @@ def _is_keep(url: str, pats: list) -> bool:
 
 
 def _list_pages() -> list:
-    """Live page targets dari CDP; [] bila CDP tak terjangkau (fail-open)."""
+    """Live page targets from CDP; [] if CDP is unreachable (fail-open)."""
     try:
         with urllib.request.urlopen(CDP + "/json/list", timeout=5) as r:
             targets = json.load(r)
@@ -212,9 +221,9 @@ def _close_target(tid: str) -> bool:
 
 
 # --- minimal WebSocket client (stdlib, mirroring ambient-browser-mcp.py
-# --- _WS dan browser-tab-cleanup-hook.py _WS: hook ini jalan di
-# --- interpreter sistem tanpa dependensi, jadi klien disalin ke dalam
-# --- file (bukan diimpor) supaya tidak ada permukaan gagal baru. ---
+# --- _WS and browser-tab-cleanup-hook.py _WS: this hook runs in the
+# --- system interpreter with no dependencies, so the client is copied
+# --- into the file (not imported) to add no new failure surface. ---
 class _WS:
     def __init__(self, url: str, timeout: float = 10.0):
         parsed = urllib.parse.urlparse(url)
@@ -329,12 +338,12 @@ def _browser_ws_url() -> str | None:
 def _target_openers() -> dict | None:
     """Best-effort {targetId: openerId or None} via Target.getTargets.
 
-    R5-A1: cerminan MCP v1.4.0 _target_openers (R3-5). Tab yang Chrome
-    buka DARI tab lain melaporkan openerId == id tab pembukanya; tab
-    yang dibuka lewat Ctrl+T / ketik URL / /json/new melaporkan
-    openerId None. Returns None bila fetch CDP gagal — pemanggil WAJIB
-    masuk mode degraded (jangan tutup atas diff-baseline saja; itu
-    persis pembunuhan R4-3b). Fetch gagal tidak pernah crash.
+    R5-A1: mirror of MCP v1.4.0 _target_openers (R3-5). A tab Chrome
+    opened FROM another tab reports openerId == its opener tab's id;
+    a tab opened via Ctrl+T / typed URL / /json/new reports openerId
+    None. Returns None when the CDP fetch fails — the caller MUST
+    enter degraded mode (do not close on baseline-diff alone; that is
+    exactly the R4-3b kill). A failed fetch never crashes.
     """
     try:
         ws = _browser_ws_url()
@@ -372,19 +381,19 @@ def _pid_alive(pid) -> bool:
 
 
 def _load_registry() -> tuple:
-    """Registry atribusi MCP (STATE + hygiene), best-effort.
+    """MCP attribution registry (STATE + hygiene), best-effort.
 
     Returns (registry, ok). registry = {"tabs_by_pid": {pid_str: tid},
-    "seen": {tid: pid}, "created": set(tid), "hygiene_created": set(tid),
-    "opener_links": {tid: {"opener", "url", "ts"}} (v1.2).
-    "tabs" = own tab tiap proses server MCP; "seen" = tab yang diklaim
-    tiap proses; "created" = semua own tab yang pernah dibuat server
-    (hanya ditulis MCP saat membuat own tab — tab Dre tidak pernah
-    masuk sini); "hygiene_created" = created_by_agent dari hygiene.
-    ok=False bila salah satu file tak terbaca (bacaan robek karena
-    ditulis bersamaan / hilang) — pemanggil lalu menganggap atribusi
-    tak diketahui (fail-safe: spare). Tidak pernah raise, tidak
-    memakai lock (hanya baca; bacaan robek -> JSON error -> ok=False).
+    "seen": {tid: pid}, "created": set(tid), "hygiene_created":
+    set(tid), "opener_links": {tid: {"opener", "url", "ts"}} (v1.2).
+    "tabs" = each MCP server process's own tab; "seen" = tabs claimed
+    by each process; "created" = every own tab the server ever made
+    (written by the MCP only when creating an own tab — user tabs
+    never land here); "hygiene_created" = created_by_agent from
+    hygiene. ok=False when either file is unreadable (a torn read
+    from a concurrent write / missing) — the caller then treats
+    attribution as unknown (fail-safe: spare). Never raises, takes no
+    lock (read only; a torn read -> JSON error -> ok=False).
     """
     reg = {"tabs_by_pid": {}, "seen": {}, "created": set(),
            "hygiene_created": set(), "opener_links": {}}
@@ -414,9 +423,9 @@ def _load_registry() -> tuple:
 
 
 def find_baseline(session: str, turn: str):
-    """Snapshot hook SEBELUM untuk (session, turn) ini.
+    """The BEFORE hook's snapshot for this (session, turn).
 
-    Returns (baseline_ids:set, source:str) atau (None, reason:str).
+    Returns (baseline_ids:set, source:str) or (None, reason:str).
     """
     key = turn_key(session, turn)
     exact = SNAP_DIR / f"{key}.json"
@@ -438,7 +447,7 @@ def find_baseline(session: str, turn: str):
 
 
 def _link_fresh(link: dict) -> bool:
-    """True bila tautan opener-link berumur <24 jam (v1.2)."""
+    """True when an opener-link is <24 hours old (v1.2)."""
     try:
         ts = datetime.fromisoformat(str((link or {}).get("ts") or "").replace("Z", "+00:00"))
         age = (datetime.now(timezone.utc) - ts).total_seconds()
@@ -449,60 +458,65 @@ def _link_fresh(link: dict) -> bool:
 
 def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
                   openers: dict | None = None, registry: dict | None = None):
-    """Pure: tab mana yang boleh ditutup — sadar-sesi (R5-A1).
+    """Pure: which tabs may close — session-aware (R5-A1).
 
-    Returns (to_close, spared_url_or_None, kept_urls, reasons) dengan
-    reasons = {tab id: "close:<aturan>" / "spare:<aturan>"} untuk tiap
-    kandidat non-baseline non-keep (jejak audit; tab baseline/keep
-    bukan kandidat dan tidak membawa reason).
+    Returns (to_close, spared_url_or_None, kept_urls, reasons) with
+    reasons = {tab id: "close:<rule>" / "spare:<rule>"} for every
+    non-baseline non-keep candidate (audit trail; baseline/keep tabs
+    are not candidates and carry no reason).
 
-    Kandidat menutup HANYA bila teratribusi ke pemilik agen yang MATI
-    (leak, never kill — arah R3-5, diterapkan ke hook):
-      close own-tab-orphan: tab adalah own tab rekaman-STATE yang
-          pid pemiliknya mati;
-      close opener-orphan: opener tab adalah own tab rekaman-STATE
-          yang pid pemiliknya mati (anak-klik sesi yang sudah mati);
-      close seen-orphan: (dihapus — tersubsumsi opener-orphan: bila
-          opener adalah own tab pemilik-mati, aturan opener-orphan
-          sudah menutupnya; bila own tab pemilik itu sudah tertutup +
-          ter-prune dari tabs{}, tidak ada sumber yang bisa membuktikan
-          opener itu — anaknya spare, arah yang sama dengan veto
-          opener MCP _opener_veto untuk pemilik yang rekamannya hilang);
-      close created-orphan: tab ada di STATE created[] / hygiene
-          created_by_agent, tanpa rekaman pid sama sekali, opener
-          None (own tab yang rekaman pid-nya ter-prune — dibuat agen
-          berdasarkan konstruksi, bukan tab Dre);
-      close opener-orphan-link (v1.2): tautan persisten STATE
-          "opener_links" menyebut tab ini anak-klik dari own tab
-          milik pid yang MATI, URL tab masih sama seperti saat
-          tautan dicatat, tautan <24 jam — bukti pengganti sinyal
-          opener live yang sudah hilang karena pembukanya tertutup
-          duluan;
-      close own-tab-orphan-degraded: sinyal opener tak terbaca —
-          hanya aturan STATE-only di atas yang masih jalan, sisanya
-          spare.
-    Yang lain SPARE (tidak pernah ditutup):
-      baseline / keep-list / last-page (aturan lama, dipertahankan);
-      spare own-tab-live: tab adalah own tab proses MCP yang MASIH
-          HIDUP (tab kerja sesi lain — korban R4-3b);
-      spare opener-live: opener tab adalah own tab proses yang MASIH
-          HIDUP (anak-klik sesi lain yang masih jalan);
-      spare seen-live: tab diklaim STATE seen{} oleh pid yang MASIH
-          HIDUP (server itu yang berhak membersihkannya);
-      spare opener-not-agent: opener adalah tab yang bukan own tab
-          agen mana pun (dibuka dari tab Dre / tab non-agen);
-      spare unattributed: opener None dan tanpa rekaman STATE apa pun
-          (Ctrl+T / ketik URL Dre, /json/new dari tool lain);
-      spare seen-opener-mismatch: pemilik seen{} mati tapi opener
-          BUKAN own tab pemilik itu (klaim basi v1.3.9 — leak);
-      spare opener-unknown: sinyal opener tak terbaca dan tab bukan
-          own tab pemilik-mati (mode degraded).
+    A candidate closes ONLY when attributed to a DEAD agent owner
+    (leak, never kill — the R3-5 direction, applied to the hook):
+      close own-tab-orphan: the tab is a STATE-recorded own tab
+          whose owner pid is dead;
+      close opener-orphan: the tab's opener is a STATE-recorded own
+          tab whose owner pid is dead (click-child of a dead
+          session);
+      close seen-orphan: (removed — subsumed by opener-orphan: if
+          the opener is a dead owner's own tab, opener-orphan already
+          closes it; if that owner's own tab already closed + was
+          pruned from tabs{}, no source can prove that opener — the
+          child is spared, the same direction as the MCP opener veto
+          _opener_veto for an owner whose record is gone);
+      close created-orphan: the tab is in STATE created[] / hygiene
+          created_by_agent, with no pid record at all, opener None
+          (an own tab whose pid record was pruned — agent-made by
+          construction, not a user tab);
+      close opener-orphan-link (v1.2): the persistent STATE
+          "opener_links" link names this tab a click-child of an own
+          tab owned by a DEAD pid, the tab URL is still the same as
+          when the link was recorded, the link is <24 hours old —
+          substitute evidence for the live opener signal, already
+          gone because its opener closed first;
+      close own-tab-orphan-degraded: the opener signal is unreadable
+          — only the STATE-only rules above still run, the rest are
+          spared.
+    Everything else is SPARED (never closed):
+      baseline / keep-list / last-page (old rules, kept);
+      spare own-tab-live: the tab is the own tab of an MCP process
+          that is STILL ALIVE (another session's work tab — the
+          R4-3b victim);
+      spare opener-live: the tab's opener is the own tab of a process
+          that is STILL ALIVE (click-child of another live session);
+      spare seen-live: the tab is claimed in STATE seen{} by a pid
+          that is STILL ALIVE (that server has the right to clean
+          it up);
+      spare opener-not-agent: the opener is a tab that is no agent's
+          own tab (opened from a user tab / non-agent tab);
+      spare unattributed: opener None and no STATE record at all
+          (the user's Ctrl+T / typed URL, /json/new from another
+          tool);
+      spare seen-opener-mismatch: the seen{} owner is dead but the
+          opener is NOT that owner's own tab (stale v1.3.9 claim —
+          leak);
+      spare opener-unknown: the opener signal is unreadable and the
+          tab is not a dead owner's own tab (degraded mode).
 
-    openers=None berarti Target.getTargets gagal (degraded).
-    registry=None berarti STATE/hygiene tak terbaca (degraded): tanpa
-    registry tak ada aturan tutup yang bisa jalan, jadi tidak ada yang
-    ditutup. Defaults (None/None) = mode paling aman: tidak menutup
-    apa pun — pemanggil WAJIB mengisi keduanya dari sinyal live.
+    openers=None means Target.getTargets failed (degraded).
+    registry=None means STATE/hygiene is unreadable (degraded):
+    without a registry no close rule can run, so nothing closes.
+    Defaults (None/None) = the safest mode: close nothing — the
+    caller MUST fill both from live signals.
     """
     reg = registry or {"tabs_by_pid": {}, "seen": {}, "created": set(),
                        "hygiene_created": set()}
@@ -525,8 +539,8 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
             kept.append(url)
             continue
         opener = openers.get(tid) if openers_known else None
-        # --- spare: pemilik hidup (tab sesi lain / sesi sendiri yang
-        # --- masih jalan — server itu yang berhak membersihkannya). ---
+        # --- spare: live owner (another session's tab / this
+        # --- session's still running — that server cleans it up). ---
         if tid in own_live:
             reasons[tid] = "spare:own-tab-live"
             kept.append(url)
@@ -540,17 +554,17 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
             reasons[tid] = "spare:seen-live"
             kept.append(url)
             continue
-        # --- v1.2: tautan opener persisten — pembuka sudah mati duluan,
-        # --- tapi MCP merekam buktinya saat pembuka masih hidup. Aturan
-        # --- ini jalan di mode normal MAUPUN degraded (buktinya dari
-        # --- STATE, bukan sinyal live). ---
+        # --- v1.2: persistent opener link — the opener died first,
+        # --- but the MCP recorded the proof while it was alive. This
+        # --- rule runs in normal AND degraded mode (its evidence is
+        # --- from STATE, not the live signal). ---
         link = links.get(tid) or {}
         if (isinstance(link, dict) and link.get("opener") in own_dead
                 and link.get("url") == url and _link_fresh(link)):
             candidates.append((t, "close:opener-orphan-link"))
             reasons[tid] = "close:opener-orphan-link"
             continue
-        # --- degraded: sinyal opener mati — hanya aturan STATE-only. ---
+        # --- degraded: opener signal dead — STATE-only rules only. ---
         if not openers_known:
             if tid in own_dead:
                 candidates.append((t, "close:own-tab-orphan-degraded"))
@@ -559,7 +573,7 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
                 reasons[tid] = "spare:opener-unknown"
                 kept.append(url)
             continue
-        # --- tutup: yatim pemilik-mati, terverifikasi opener. ---
+        # --- close: dead-owner orphan, opener-verified. ---
         if tid in own_dead:
             candidates.append((t, "close:own-tab-orphan"))
             reasons[tid] = "close:own-tab-orphan"
@@ -573,7 +587,7 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
             candidates.append((t, "close:created-orphan"))
             reasons[tid] = "close:created-orphan"
             continue
-        # --- spare: tidak teratribusi ke pemilik agen mana pun. ---
+        # --- spare: attributed to no agent owner at all. ---
         if opener is not None:
             reasons[tid] = "spare:opener-not-agent"
         elif owner is not None:
@@ -581,8 +595,8 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
         else:
             reasons[tid] = "spare:unattributed"
         kept.append(url)
-    # Last-page guard (aturan lama, dipertahankan): jangan pernah
-    # menutup page terakhir — Chrome quit bila itu terjadi.
+    # Last-page guard (old rule, kept): never close the last
+    # page — Chrome quits if that happens.
     to_close = [t for t, _ in candidates]
     spared = None
     if to_close and len(to_close) >= len(live_pages):
@@ -597,16 +611,17 @@ def decide_closes(live_pages: list, baseline_ids: set, keep_pats: list,
 
 
 def _unwrap_result_text(result):
-    """Ambil dict terdalam dari hasil tool browser_done.
+    """Extract the innermost dict from a browser_done tool result.
 
-    D44-K5-live (terbukti dari state.db read-only sesi b2b-f3k5): hasil
-    MCP TIDAK sampai sebagai JSON telanjang — ia dibungkus envelope
-    <untrusted_tool_result source="..."> + preamble, dan di dalamnya
-    {"result": "<string JSON _ok dict>"} (dua lapis JSON). json.loads
-    sekali gagal sehingga parse_claimed_closed selalu None dan verifikasi
-    closed[] live SELALU dilewati (4/4 post_tool_call sesi b2b-f3k5).
-    Fungsi ini melepas envelope lalu mem-parse sampai dua lapis; bentuk
-    lama (JSON telanjang / dict) tetap diterima. Return dict atau None.
+    D44-K5-live (proven from the read-only state.db of one session):
+    the MCP result does NOT arrive as bare JSON — it is wrapped in an
+    <untrusted_tool_result source="..."> envelope + preamble, and
+    inside it {"result": "<JSON string of the _ok dict>"} (two JSON
+    layers). One json.loads fails, so parse_claimed_closed was always
+    None and live closed[] verification was ALWAYS skipped (4/4
+    post_tool_call in that session). This function strips the
+    envelope, then parses up to two layers; the old shapes (bare
+    JSON / dict) are still accepted. Returns a dict or None.
     """
     if isinstance(result, dict):
         return result
@@ -617,8 +632,8 @@ def _unwrap_result_text(result):
                   text, re.DOTALL)
     if m:
         text = m.group(1).strip()
-    # Preamble kepercayaan ("The following content was retrieved...") di
-    # dalam envelope mendahului JSON — mulai parse dari '{' pertama.
+    # The trust preamble ("The following content was retrieved...")
+    # inside the envelope precedes the JSON — parse from the first '{'.
     start = text.find("{")
     if start > 0:
         text = text[start:]
@@ -636,10 +651,11 @@ def _unwrap_result_text(result):
 
 
 def parse_claimed_closed(result) -> list | None:
-    """Ambil klaim closed[] dari hasil browser_done (str JSON / dict /
-    string terbungkus envelope <untrusted_tool_result>).
+    """Extract the closed[] claim from a browser_done result (JSON
+    string / dict / string wrapped in an <untrusted_tool_result>
+    envelope).
 
-    Returns list klaim (id/URL/judul) atau None bila tak bisa diparse.
+    Returns the claim list (ids/URLs/titles) or None if unparseable.
     """
     data = _unwrap_result_text(result)
     if not isinstance(data, dict):
@@ -651,10 +667,10 @@ def parse_claimed_closed(result) -> list | None:
 
 
 def verify_claimed(claimed: list, live_pages: list) -> list:
-    """Klaim closed[] mana yang MASIH hidup di CDP (jejak-vs-jawaban).
+    """Which closed[] claims are STILL alive in CDP (trace vs answer).
 
-    Cocokkan per entri klaim terhadap id / URL / judul tab live.
-    Returns daftar klaim yang masih terbuka (kosong = terverifikasi).
+    Matches each claim entry against live tab id / URL / title.
+    Returns the list of claims still open (empty = verified).
     """
     still = []
     for claim in claimed:
@@ -683,7 +699,7 @@ def write_claim_flag(session: str, source: str, still_open: list, detail: str) -
 
 
 def close_leftovers(session: str, turn: str, dry: bool) -> dict:
-    """Satu pass diff-close. Returns ringkasan; tidak pernah raise."""
+    """One diff-close pass. Returns a summary; never raises."""
     out = {"closed": [], "still_open": [], "skipped": None, "kept": 0,
            "reasons": {}, "spared": []}
     baseline, source = find_baseline(session, turn)
@@ -697,7 +713,7 @@ def close_leftovers(session: str, turn: str, dry: bool) -> dict:
         log(f"after session={session} turn={turn}: NO-OP (CDP unreachable)")
         return out
     pats = _keep_patterns()
-    # R5-A1: sinyal atribusi — peta opener (CDP) + registry MCP (STATE).
+    # R5-A1: attribution signals — opener map (CDP) + MCP registry (STATE).
     openers = _target_openers()
     registry, reg_ok = _load_registry()
     if openers is None:
@@ -739,7 +755,7 @@ def close_leftovers(session: str, turn: str, dry: bool) -> dict:
         else:
             log(f"after session={session} turn={turn}: FAILED to close "
                 f"{url!r} ({why}) hook=v{HOOK_VERSION}")
-    # Verifikasi pasca-tutup (bukan klaim niat).
+    # Post-close verification (not a claim of intent).
     live_after = _list_pages()
     live_ids = {t.get("id") for t in live_after}
     out["still_open"] = [t.get("url", "") for t in to_close
@@ -758,12 +774,13 @@ def close_leftovers(session: str, turn: str, dry: bool) -> dict:
 
 
 def _run_claim_catchup(session: str, turn: str, dry: bool) -> None:
-    """M2 (B2f): catch-up guard klaim di on_session_end.
+    """M2 (B2f): claim-guard catch-up on on_session_end.
 
-    Memuat mayo-tab-claim-guard.py (file yang sama dengan deploy live,
-    di direktori yang sama) lalu memanggil catchup_check(). Selalu
-    fail-open: error apa pun dicatat di log hook ini, diff-close tidak
-    terganggu, exit tetap 0. Env MAYO_CLAIM_GUARD_FILE hanya untuk tes.
+    Loads mayo-tab-claim-guard.py (the same file as the live deploy,
+    in the same directory) and calls catchup_check(). Always
+    fail-open: any error is recorded in this hook's log, diff-close
+    is undisturbed, exit stays 0. Env MAYO_CLAIM_GUARD_FILE is for
+    tests only.
     """
     try:
         import importlib.util
@@ -773,8 +790,8 @@ def _run_claim_catchup(session: str, turn: str, dry: bool) -> None:
         spec = importlib.util.spec_from_file_location(
             "mayo_tab_claim_guard", guard_path)
         if spec is None or spec.loader is None:
-            log(f"catchup session={session}: guard module tidak bisa "
-                f"dimuat ({guard_path}) — dilewati")
+            log(f"catchup session={session}: guard module cannot be "
+                f"loaded ({guard_path}) — skipped")
             return
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -796,36 +813,36 @@ def main() -> int:
         turn = str(extra.get("turn_id") or extra.get("task_id") or "")
         profile = str(payload.get("profile") or "")
         dry = session.startswith("test-")
-        # Pengaman ganda: post_tool_call hanya untuk browser_done.
+        # Double guard: post_tool_call only for browser_done.
         if event == "post_tool_call" and tool not in BROWSER_DONE_NAMES:
             print("{}")
             return 0
         out = close_leftovers(session, turn, dry)
-        # M2 (B2f): catch-up guard klaim — hanya on_session_end, sesudah
-        # diff-close. post_tool_call tidak menjalankan catch-up (klaim
-        # browser_done sudah diverifikasi di bawah via CDP).
+        # M2 (B2f): claim-guard catch-up — on_session_end only, after
+        # diff-close. post_tool_call runs no catch-up (the
+        # browser_done claim is verified below via CDP).
         if event == "on_session_end":
             _run_claim_catchup(session, turn, dry)
-        # Verifikasi klaim closed[] browser_done terhadap CDP live.
+        # Verify browser_done's closed[] claim against live CDP.
         if event == "post_tool_call" and tool in BROWSER_DONE_NAMES:
             claimed = parse_claimed_closed(extra.get("result"))
             if claimed is None:
-                log(f"verify session={session}: result browser_done tak bisa "
-                    f"diparse (bukan JSON closed[]) — verifikasi dilewati")
+                log(f"verify session={session}: browser_done result cannot "
+                    f"be parsed (not closed[] JSON) — verification skipped")
             else:
                 live = _list_pages()
                 still = verify_claimed(claimed, live)
                 if still:
-                    log(f"verify session={session}: MISMATCH klaim closed[] "
-                        f"vs CDP — masih terbuka: {still}")
+                    log(f"verify session={session}: MISMATCH closed[] claim "
+                        f"vs CDP — still open: {still}")
                     if not dry:
                         write_claim_flag(
                             session, "browser_done", still,
-                            "browser_done mengklaim menutup tab ini, "
-                            "tetapi CDP /json/list masih menampilkannya.")
+                            "browser_done claimed to close this tab, "
+                            "but CDP /json/list still shows it.")
                 else:
                     log(f"verify session={session}: OK closed[] "
-                        f"terverifikasi CDP ({len(claimed)} tab)")
+                        f"verified by CDP ({len(claimed)} tabs)")
     except Exception as exc:
         log(f"hook error (fail-open): {exc}")
     print("{}")

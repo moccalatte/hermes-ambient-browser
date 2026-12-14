@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for hook mayo-tab-after v1.2 (Fase Perbaikan W-D butir 23
+"""Unit tests for hook mayo-tab-after v1.2 (Fix Phase W-D item 23
 — opener-orphan-link).
 
 The hook reads the same STATE "opener_links" the MCP v1.4.4 writes:

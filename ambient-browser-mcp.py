@@ -138,7 +138,7 @@ OWN tab at exit, so there is no shared tab left on a random URL. The
 snapshot is still taken: tabs_before is the baseline the exit diff-close
 compares against. _decide_restore is retained as a pure function + unit
 tests only, as the record of the old guard.)
-(v1.3.8, Perbaikan Lanjutan B1-login, 2026-12-03: login verdicts now
+(v1.3.8, Follow-up Fixes B1-login, 2026-12-03: login verdicts now
 require settle + re-probe. Measured ground truth: X shows 0 articles
 until ~6 s AFTER readyState complete; FB/IG never reach readyState
 complete while content renders; Threads/LinkedIn feeds render 0
@@ -154,7 +154,7 @@ else still loading/empty is "unverified" with an explicit
 wait-and-recheck hint, never a login claim. New tool
 browser_login_status: the explicit check an agent MUST call before
 claiming "not logged in" about any page.)
-(v1.3.9, Ronde 2 R2-13 — exit-path P0 fix, 2026-12-04: the v1.3.5 rule
+(v1.3.9, Round 2 R2-13 — exit-path P0 fix, 2026-12-04: the v1.3.5 rule
 "close any unattributed post-snapshot background tab" killed Dre's
 tabs at exit (proven live 2026-12-03: Dre's newtab + FB work tab
 closed by browser_done). The v1.3.5 assumption — "an unattributed
@@ -181,7 +181,7 @@ it is indistinguishable from a tab the agent's own click opened
 (target=_blank). Invariant this version guarantees: a tab already
 present BEFORE the first tool call of a session is never closed
 by the exit path.)
-(v1.4.0, Ronde 3 R3-5 — mid-turn discriminator, 2026-12-04: the
+(v1.4.0, Round 3 R3-5 — mid-turn discriminator, 2026-12-04: the
 v1.3.9 residue is fixed, not accepted. The signal that DOES
 distinguish them is the tab's opener: CDP Target.getTargets reports
 openerId for every page target — a tab opened FROM this process's
@@ -214,7 +214,7 @@ Dre clicking a link inside the agent's tab — which he never does;
 the tab is exclusive to the session) is indistinguishable from the
 agent's own click and closes at exit; a tab opened with
 rel=noopener (opener suppressed) leaks instead of closing.)
-(v1.4.1, Ronde 4 R4-6 — browser_cdp_click, 2026-12-04: R3-1 proved
+(v1.4.1, Round 4 R4-6 — browser_cdp_click, 2026-12-04: R3-1 proved
 live that a trusted CDP click (Input.dispatchMouseEvent) at fresh
 viewport coordinates opens the X caret menu and the Threads ...
 menu first try (X 2/2 hidden, Threads 1/1 hidden) — but no agent
@@ -231,7 +231,7 @@ human-click x,y path), so always pass viewport_x/viewport_y from
 browser_locate. Sets _PROC["clicked"] (a click can open a tab) and, like
 every browser_* tool, runs under the D44 turn lock. No human-input
 ledger/rate limit: this is a CDP call, not a physical action.)
-(v1.4.3, Ronde 7 R7-2 §5.3, 2026-12-04: browser_type's field finder
+(v1.4.3, Round 7 R7-2 §5.3, 2026-12-04: browser_type's field finder
 now uses the SAME deep traversal as _LOCATE_JS (queryDeep: open
 shadow roots + same-origin iframes), so it can type into a field
 that only exists inside shadow DOM (Reddit search, T-Reddit probe:
@@ -247,7 +247,7 @@ fail focus_ok. Flat-DOM pages behave exactly as before:
 queryDeep(document, sel) == document.querySelector(sel) there,
 and the candidate list is the same set. VERSION 1.4.2 -> 1.4.3;
 tests updated to match.)
-(v1.4.4, Fase Perbaikan W-D butir 23/24, 2026-12-07: opener-link
+(v1.4.4, Fix Phase W-D items 23/24, 2026-12-07: opener-link
 persistence — the R5-A1 follow-up leak, closed. Target.getTargets
 only reports openerId while the opener tab is still alive; once the
 opener closes first (cron, an earlier browser_done, the last-page
@@ -264,7 +264,7 @@ is Dre's now, and a stale link proves nothing). The hook
 mayo-tab-after v1.2 reads the same STATE links. Leak direction
 unchanged everywhere else: no link, changed URL, or expired link
 still spares. VERSION 1.4.3 -> 1.4.4; tests updated to match.)
-(v1.4.2, Ronde 6 R6-6 §5.4+§5.5, 2026-12-04: (a) §5.5 — the
+(v1.4.2, Round 6 R6-6 §5.4+§5.5, 2026-12-04: (a) §5.5 — the
 "screen x/y are REFUSED" claim was FALSE (M3, R6-6: in-bounds
 screen coordinates passed as viewport_x/viewport_y are ACCEPTED
 and click the wrong point — the server cannot tell screen from
@@ -369,15 +369,15 @@ STATE_FILE = BASE / "ambient-browser-tab.json"
 HYGIENE_FILE = BASE / "ambient-browser-hygiene.json"
 KEEP_FILE = Path.home() / ".config" / "browser-tools" / "keep-tabs.txt"
 CDP = os.environ.get("BROWSER_CDP_URL", "http://127.0.0.1:9222")
-# H1 (R4-7): kanonik human_input.py kini serumah dengan MCP ini
-# (~/dev/ambient-browser/human_input.py). Default = file di sebelah
-# MCP yang sedang jalan: di repo = repo, di deploy live
-# (~/.local/share/browser-tools/) = file live yang sama. Env
-# BROWSER_HUMAN_INPUT tetap menang bila di-set eksplisit.
+# H1 (R4-7): the canonical human_input.py now lives with this MCP
+# (~/dev/ambient-browser/human_input.py). Default = the file next to
+# the running MCP: in the repo = the repo copy, in the live deploy
+# (~/.local/share/browser-tools/) = that same live file. Env
+# BROWSER_HUMAN_INPUT still wins when set explicitly.
 HUMAN_INPUT = Path(os.environ.get(
     "BROWSER_HUMAN_INPUT",
     str(Path(__file__).resolve().parent / "human_input.py")))
-# H6 (R4-7): cdp_point.py kini di scripts/ serumah dengan MCP.
+# H6 (R4-7): cdp_point.py now lives in scripts/ with the MCP.
 CDP_POINT = Path(os.environ.get(
     "BROWSER_CDP_POINT",
     str(Path(__file__).resolve().parent / "scripts" / "cdp_point.py")))
@@ -549,15 +549,16 @@ def _safe_provenance() -> dict:
     return {"provenance": "live-dom",
             "safe_mode": bool(SAFE_MODE)}
 
-# Ronde 5 (S8/Threads, 28 Nov 2026): semua tool MCP bersifat deferred —
-# hanya bisa dipanggil lewat bridge `tool_call`. Panggilan LANGSUNG
-# dengan nama mcp__ambient_browser__... dijawab Hermes "does not exist"
-# (terbukti ronde 4: s8b/threads-a gagal total karenanya). tool_search
-# mengiklankan nama lengkap tool MCP sehingga model terpancing memanggil
-# langsung. Prefix ini ditambahkan ke SEMUA deskripsi di tools/list agar
-# model memilih bridge sejak awal. Perubahan deskripsi saja (tanpa ubah
-# perilaku tool) — aktif SETELAH proses MCP di-respawn (restart gateway
-# oleh koordinator); proses MCP yang sedang jalan tetap memakai v1.1.0.
+# Round 5 (S8/Threads, 28 Nov 2026): every MCP tool is deferred —
+# callable only through the `tool_call` bridge. A DIRECT call under
+# the name mcp__ambient_browser__... is answered by Hermes with
+# "does not exist" (proven in round 4: two sessions failed outright
+# because of it). tool_search advertises the full MCP tool names, so
+# the model is tempted to call directly. This prefix is added to
+# EVERY description in tools/list so the model picks the bridge from
+# the start. Description-only change (no tool behaviour change) —
+# active AFTER the MCP process is respawned (gateway restart by the
+# coordinator); the running MCP process keeps using v1.1.0.
 VIA_TOOL_CALL = (
     "[CALL ONLY VIA tool_call — never call mcp__ambient_browser__... "
     "directly; a direct call fails with 'does not exist'. Call tool_call "
@@ -699,7 +700,7 @@ _D44_WATCHER_STARTED = False
 
 
 def _d44_start_idle_watcher() -> None:
-    """Background timer (Fase 0 sisa): a holder that goes idle must
+    """Background timer (Phase 0 leftover): a holder that goes idle must
     release even when no further call ever arrives in this process —
     the old check only ran on the NEXT call in the same process, so
     a live-but-idle gateway MCP locked the browser forever."""
@@ -2203,13 +2204,14 @@ def _navigate_and_wait(tab: dict, url: str, wait_s: float = 8.0) -> dict:
                 break
         except Exception:
             pass
-    # Ronde 11 (S7): laporkan URL AKHIR, bukan URL yang diminta.
-    # youtube.com/feed/trending dialihkan YouTube ke https://www.youtube.com/
-    # (terbukti live 29 Nov 2026: open mengembalikan judul "Beranda -
-    # YouTube", location akhir youtube.com/) — mengembalikan URL yang
-    # diminta membuat model percaya ia sedang membaca halaman trending,
-    # padahal yang dibaca adalah Beranda. Judul juga dibaca ulang di
-    # akhir agar konsisten dengan URL akhir.
+    # Round 11 (S7): report the FINAL URL, not the requested URL.
+    # youtube.com/feed/trending is redirected by YouTube to
+    # https://www.youtube.com/ (proven live 29 Nov 2026: open
+    # returned the title "Beranda - YouTube", final location
+    # youtube.com/) — returning the requested URL makes the model
+    # believe it is reading the trending page when it is reading the
+    # home page. The title is also re-read at the end so it stays
+    # consistent with the final URL.
     try:
         final_url = _cdp_eval(ws_url, "window.location.href",
                               timeout=5.0) or url
@@ -2225,14 +2227,14 @@ def _navigate_and_wait(tab: dict, url: str, wait_s: float = 8.0) -> dict:
 
 
 def dedupe_titles(titles):
-    """Judul video unik, urutan tampil dipertahankan. Pure."""
+    """Unique video titles, display order kept. Pure."""
     seen = set()
     out = []
     for t in titles or []:
         t = (t or "").strip()
         if not t or t in seen:
             continue
-        # Durasi ("1.00.30", "15.23") dan label UI bukan judul.
+        # Durations ("1.00.30", "15.23") and UI labels are not titles.
         if re.fullmatch(r"\d{1,2}[.:]\d{2}([.:]\d{2})?", t):
             continue
         seen.add(t)
@@ -2241,8 +2243,8 @@ def dedupe_titles(titles):
 
 
 def is_youtube_home_url(url):
-    """True bila URL adalah halaman feed YouTube (Beranda / trending
-    yang dialihkan) — bukan halaman video / search / channel. Pure."""
+    """True when the URL is the YouTube feed page (home / redirected
+    trending) — not a video / search / channel page. Pure."""
     try:
         p = urllib.parse.urlparse(url or "")
     except Exception:
@@ -2253,8 +2255,8 @@ def is_youtube_home_url(url):
 
 
 def youtube_titles_block(titles, url):
-    """Blok terstruktur judul video untuk di-prepend ke browser_read.
-    Pure. Kosong bila tidak ada judul."""
+    """Structured video-title block to prepend to browser_read.
+    Pure. Empty when there are no titles."""
     items = dedupe_titles(titles)
     if not items:
         return ""
@@ -2655,7 +2657,7 @@ _REPLIES_JS = """(() => {
     });
   }
   for (const a of document.querySelectorAll('article')) push(a);
-  // v1.3.2 (Ronde 2, D41): Facebook feed items are NOT <article>
+  // v1.3.2 (Round 2, D41): Facebook feed items are NOT <article>
   // elements and most of them carry NO /posts/ permalink in the mounted
   // DOM (the same 1-in-10 permalink gap the scraper extension fixed in
   // V2.14) — so the link-seeded passes above find almost nothing on a
@@ -2737,7 +2739,7 @@ _REPLIES_JS = """(() => {
 })()"""
 
 # JS for browser_safe_collect on Facebook: group attribution per feed
-# item (Training Camp Ronde 2, D41 — v1.3.1). _REPLIES_JS above is
+# item (Training Camp Round 2, D41 — v1.3.1). _REPLIES_JS above is
 # generic (author = first text line, which on FB is often the GROUP
 # name, not the person) and carries no group context at all — so a
 # group post collected from the home feed lost both its group and its
@@ -2845,16 +2847,17 @@ _FB_GROUP_JS = """(() => {
   return {rows: rows};
 })()"""
 
-# v1.3.4 (D43, Shopee training camp, Builder 3 — rebase dari v1.3.3 B4) —
-# STUB, diisi setelah probe DOM live (selektor kartu produk shopee.co.id
-# TIDAK ditebak). Harvester kartu produk Shopee dari DOM yang sudah
-# tampil: tiap item {name, price_rp (angka, dari teks "Rp..."),
-# price_text, sold (angka, dari "Terjual ..."), rating (bintang),
-# reviews (jumlah ulasan), shop, shop_badge (Shopee Mall / Star+ /
-# Star Seller bila tampil), url (kanonik produk), image_url}.
-# Dipanggil harvest() di tool_browser_safe_collect hanya bila host
-# shopee.co.id; hasilnya di-merge ke item safe-collect (provenance
-# live-dom + page_url + collected_at ikut seperti biasa).
+# v1.3.4 (D43, Shopee training camp, Builder 3 — rebase of v1.3.3 B4) —
+# STUB, filled in after a live DOM probe (shopee.co.id product-card
+# selectors are NOT guessed). Shopee product-card harvester from the
+# already-rendered DOM: each item {name, price_rp (number, from the
+# "Rp..." text), price_text, sold (number, from "Terjual ..."),
+# rating (stars), reviews (review count), shop, shop_badge (Shopee
+# Mall / Star+ / Star Seller when shown), url (canonical product),
+# image_url}. Called by harvest() in tool_browser_safe_collect only
+# when the host is shopee.co.id; its result is merged into the
+# safe-collect items (provenance live-dom + page_url + collected_at
+# ride along as usual).
 _SHOPEE_JS = """(() => {
   return {items: []};
 })()"""
@@ -3898,13 +3901,13 @@ def tool_browser_read(args: dict) -> dict:
         url = _cdp_eval(ws_url, "window.location.href", timeout=5.0) or ""
         title = _cdp_eval(ws_url, "document.title", timeout=5.0) or ""
         text = _cdp_eval(ws_url, "document.body ? document.body.innerText : ''", timeout=10.0) or ""
-        # Ronde 11 (S7): di halaman feed YouTube, prepend daftar judul
-        # video terstruktur dari DOM. innerText mentah mencampur
-        # navigasi/iklan/durasi sehingga model berputar mencari
-        # "trending" yang tidak ada (r10 Discord 0/2) — padahal judul
-        # ADA di halaman (48 link /watch? terukur live 29 Nov).
-        # Hanya untuk halaman feed (Beranda/trending); halaman video /
-        # search / channel tidak disentuh.
+        # Round 11 (S7): on the YouTube feed page, prepend the
+        # structured video-title list from the DOM. Raw innerText
+        # mixes navigation/ads/durations, so the model spins looking
+        # for a "trending" that is not there (r10 Discord 0/2) — even
+        # though the titles ARE on the page (48 /watch? links measured
+        # live 29 Nov). Feed page only (home/trending); video /
+        # search / channel pages are untouched.
         if is_youtube_home_url(url):
             try:
                 titles = _cdp_eval(ws_url, _YT_TITLES_JS, timeout=10.0)
@@ -3989,7 +3992,7 @@ def tool_browser_locate(args: dict) -> dict:
             # v1.4.6: not-found is a successful READ (found=false),
             # not an error — three locate misses used to trip the
             # client circuit breaker and pause even browser_read
-            # (sesi 9: element scrolled out of a virtualised DOM).
+            # (session 9: element scrolled out of a virtualised DOM).
             return {"ok": True, "found": False,
                     "matched": selector or text,
                     "hint": "Nothing on the page matches right now. "
@@ -4270,7 +4273,7 @@ def tool_browser_click(args: dict) -> dict:
 
 
 def _cdp_click_at(ws_url: str, vx: int, vy: int, clicks: int = 1) -> None:
-    """Trusted CDP click at VIEWPORT coordinates (v1.4.1, Ronde 4 R4-6).
+    """Trusted CDP click at VIEWPORT coordinates (v1.4.1, Round 4 R4-6).
 
     Input.dispatchMouseEvent sequence proven live by R3-1 (2026-12-04):
     mouseMoved -> mousePressed (left, clickCount N) -> mouseReleased,
@@ -4293,7 +4296,7 @@ def _cdp_click_at(ws_url: str, vx: int, vy: int, clicks: int = 1) -> None:
 
 
 def tool_browser_cdp_click(args: dict) -> dict:
-    """Trusted CDP click at viewport coordinates (v1.4.1, Ronde 4 R4-6).
+    """Trusted CDP click at viewport coordinates (v1.4.1, Round 4 R4-6).
 
     R3-1 proved live that this — and only this — opens the X caret
     menu and the Threads ... menu first try, where browser_click's
@@ -4846,9 +4849,10 @@ def tool_browser_human_click(args: dict) -> dict:
                 _human_ledger("browser_human_click", a, url, False)
                 return pt
             if not pt.get("visible"):
-                # Ronde 6 R6-6 §5.4: samakan dengan browser_point —
-                # selector di luar viewport DITOLAK, bukan diklik buta
-                # (FB4 10:15:53: klik titik stale/di luar viewport).
+                # Round 6 R6-6 §5.4: same as browser_point — a
+                # selector outside the viewport is REFUSED, not
+                # blind-clicked (FB4 10:15:53: a stale/out-of-viewport
+                # point was clicked).
                 _human_note("browser_human_click", a, False)
                 _human_ledger("browser_human_click", a, url, False)
                 return _fail(f"browser_human_click: '{selector}' is outside the visible "
@@ -5148,7 +5152,7 @@ def tool_browser_safe_collect(args: dict) -> dict:
                 }
                 order.append(key)
                 new += 1
-            # v1.3.1 (Ronde 2, D41): on Facebook, merge group attribution
+            # v1.3.1 (Round 2, D41): on Facebook, merge group attribution
             # from _FB_GROUP_JS into the harvested items. Match by
             # canonical post URL first; else by the normalised text key
             # (author + first 80 chars). Only fills fields the generic
@@ -5345,12 +5349,12 @@ def tool_browser_safe_collect(args: dict) -> dict:
 
 
 # ------------------------------------------- verified click / form (v1.4.6)
-# Fase 3 mandat 2026-12-12. General mechanisms, no per-site knowledge:
+# Phase 3 mandate 2026-12-12. General mechanisms, no per-site knowledge:
 # 1. browser_click_verified — snapshot target identity+geometry twice
 #    (settle between), refuse when it moved / is covered / disabled /
 #    vanished, physical human-input click, then a FRESH independent
 #    read decides verified=true/false. The click result alone is
-#    never the proof (DSH pola 2 tahap MCP + pola 3, mechanised).
+#    never the proof (DSH MCP 2-stage pattern + pattern 3, mechanised).
 # 2. browser_form_verified — fill each field with physical input,
 #    READ BACK every field value, refuse to submit on any mismatch,
 #    submit via the same verified-click core, verify the outcome
@@ -5843,7 +5847,7 @@ def tool_browser_form_verified(args: dict) -> dict:
             if snap.get("tag") == "SELECT":
                 # The click opened the native dropdown; while it is
                 # open, arrow keys only move the highlight and later
-                # typing is swallowed by the dropdown (live Fase 3:
+                # typing is swallowed by the dropdown (live Phase 3:
                 # select ended on the last option, next field empty).
                 # Close it (focus stays), then cycle with readback.
                 _xdotool_key("Escape")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for ambient-browser MCP v1.4.4 (Fase Perbaikan W-D butir
+"""Unit tests for ambient-browser MCP v1.4.4 (Fix Phase W-D item
 23/24 — opener-link persistence).
 
 The leak: Target.getTargets only reports openerId while the opener

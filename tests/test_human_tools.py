@@ -179,8 +179,8 @@ class HumanToolsTest(unittest.TestCase):
         self.assertEqual(json.loads(lines[0])["tool"], "browser_human_click")
 
     def test_human_click_selector_outside_viewport_refused(self):
-        # Ronde 6 R6-6 §5.4: selector di luar viewport DITOLAK, sama
-        # seperti browser_point (bukan diklik buta — FB4 10:15:53).
+        # Round 6 R6-6 §5.4: a selector outside the viewport is
+        # REFUSED, same as browser_point (not blind-clicked — FB4).
         self.patch("_tidy_tabs", lambda: 0)
         self.patch("_managed_tab", lambda: {"webSocketDebuggerUrl": "ws://x"})
         self.patch("_managed_url", lambda: "https://x.com/home")
@@ -215,7 +215,7 @@ class HumanToolsTest(unittest.TestCase):
         self.assertEqual(seen[0][2:], ["--dry-run", "scroll", "down", "2"])
 
     def test_human_input_real_script_dry_run(self):
-        """The REAL human_input.py (kanonik H1, serumah dengan MCP):
+        """The REAL human_input.py (canonical H1, living with the MCP):
         --dry-run scroll/type plan without moving anything or needing
         xdotool / a display. Guards the flag-order fix above."""
         script = (Path(__file__).resolve().parent.parent

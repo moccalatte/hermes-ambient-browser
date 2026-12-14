@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fase 3 (2026-12-12): verified click/form + locate breaker + lock idle.
+"""Phase 3 (2026-12-12): verified click/form + locate breaker + lock idle.
 Stubbed CDP/human-input; no Chrome. Run: python3 tests/test_fase3_verified.py
 """
 import importlib.util, os, sys, tempfile, time

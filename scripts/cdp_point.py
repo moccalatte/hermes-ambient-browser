@@ -1,36 +1,42 @@
 #!/usr/bin/env python3
-"""cdp_point.py — koordinat LAYAR dari elemen halaman Chrome Dre (CDP read-only).
+"""cdp_point.py — SCREEN coordinates of a Chrome page element (CDP
+read-only).
 
-MASALAH yang dipecahkan: getBoundingClientRect() menghasilkan koordinat
-VIEWPORT (relatif ke area halaman), BUKAN koordinat layar. xdotool butuh
-koordinat LAYAR. Chrome Dre adalah jendela FLOATING (bukan fullscreen):
-posisi + tinggi UI browser harus ditambahkan. Memakai rect mentah sebagai
-koordinat layar meleset ~560px ke kiri + ~185px ke atas (terbukti live
-2026-11-14: klik mendarat di wallpaper, scroll 100x tidak menggerakkan
-halaman karena mouse di luar jendela).
+PROBLEM solved: getBoundingClientRect() yields VIEWPORT coordinates
+(relative to the page area), NOT screen coordinates. xdotool needs
+SCREEN coordinates. The user's Chrome is a FLOATING window (not
+fullscreen): the window position + browser UI height must be added.
+Using the raw rect as screen coordinates misses ~560px to the left +
+~185px up (proven live 2026-11-14: the click landed on the wallpaper,
+scrolling 100x did not move the page because the mouse was outside
+the window).
 
-Rumus (dihitung live tiap panggilan — jendela bisa dipindah Dre):
+Formula (computed live on every call — the user can move the window):
   screen_x = window.screenX + (outerWidth - innerWidth)/2 + rect.x
   screen_y = window.screenY + (outerHeight - innerHeight) + rect.y
   (2026-11-14: screenX=560, screenY=42, outer 945x1033, inner 945x890
-   -> offset x +560, offset y +185; devicePixelRatio 1, jadi CSS px == px
-   layar. Bila Dre maximize jendela, rumusnya tetap benar.)
+   -> offset x +560, offset y +185; devicePixelRatio 1, so CSS px ==
+   screen px. If the user maximises the window, the formula stays
+   correct.)
 
-Pakai:
-  cdp_point.py "<css-selector>"   -> tengah KOTAK BARIS PERTAMA elemen
-                                     pertama (getClientRects()[0] — untuk
-                                     link yang membungkus 2 baris, tengah
-                                     getBoundingClientRect bisa jatuh di
-                                     luar elemen), cetak "X Y"
-  cdp_point.py --expr "<js>"      -> JS harus kembalikan {x, y} viewport,
-                                     cetak "X Y" (sudah dikoreksi)
-  cdp_point.py --eval "<js>"      -> cetak nilai mentah (JSON) — untuk
-                                     baca scrollY, metrik, dsb.
-  Semua mode HANYA BACA (Runtime.evaluate). Klik/scroll/ketik tetap via
-  human_input.py / computer_use — JANGAN via CDP.
+Usage:
+  cdp_point.py "<css-selector>"   -> centre of the FIRST LINE BOX of
+                                     the first element
+                                     (getClientRects()[0] — for a link
+                                     wrapping 2 lines, the
+                                     getBoundingClientRect centre can
+                                     fall outside the element), prints
+                                     "X Y"
+  cdp_point.py --expr "<js>"      -> JS must return {x, y} viewport,
+                                     prints "X Y" (already corrected)
+  cdp_point.py --eval "<js>"      -> print the raw value (JSON) — to
+                                     read scrollY, metrics, etc.
+  Every mode is READ-ONLY (Runtime.evaluate). Click/scroll/type stay
+  via human_input.py / computer_use — NEVER via CDP.
 
-Exit: 0 OK; 1 CDP tidak terjangkau / elemen tidak ketemu; 2 elemen di luar
-viewport terlihat (scroll dulu dengan human_input.py, lalu panggil lagi).
+Exit: 0 OK; 1 CDP unreachable / element not found; 2 element outside
+the visible viewport (scroll first with human_input.py, then call
+again).
 """
 import asyncio
 import json
@@ -46,9 +52,9 @@ def page_target():
         with urllib.request.urlopen(CDP_LIST, timeout=10) as r:
             pages = [t for t in json.load(r) if t["type"] == "page"]
     except Exception as e:
-        sys.exit(f"error: CDP :9222 tidak terjangkau: {e}")
+        sys.exit(f"error: CDP :9222 unreachable: {e}")
     if not pages:
-        sys.exit("error: tidak ada tab page di Chrome")
+        sys.exit("error: no page tab in Chrome")
     return pages[0]
 
 
@@ -68,7 +74,7 @@ async def cdp_eval(expr):
                             str(m["result"]["exceptionDetails"])[:300])
                     return m["result"]["result"].get("value")
     except Exception as e:
-        sys.exit(f"error: CDP evaluate gagal: {e}")
+        sys.exit(f"error: CDP evaluate failed: {e}")
 
 
 OFFSET_JS = ("const ox = window.screenX + (window.outerWidth - window.innerWidth) / 2;"
@@ -85,19 +91,20 @@ def main(argv):
         js = ("(() => { const el = document.querySelector(%s);"
               " if (!el) return {error: %s};"
               " const rs = el.getClientRects();"
-              " if (!rs.length) return {error: 'elemen tanpa kotak terlihat'};"
+              " if (!rs.length) return {error: 'element has no visible box'};"
               " const r = rs[0]; %s"
               " const cx = r.x + r.width / 2, cy = r.y + r.height / 2;"
               " if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight)"
-              " return {error: 'elemen di luar viewport terlihat — scroll dulu'};"
+              " return {error: 'element outside the visible viewport"
+              " — scroll first'};"
               " return {x: Math.round(ox + cx), y: Math.round(oy + cy)}; })()"
-              % (json.dumps(sel), json.dumps("elemen tidak ketemu: " + sel),
+              % (json.dumps(sel), json.dumps("element not found: " + sel),
                  OFFSET_JS))
         v = run(js)
     elif len(argv) == 3 and argv[1] == "--expr":
         js = ("(() => { const p = (%s); %s"
               " if (p.x < 0 || p.y < 0 || p.x > window.innerWidth || p.y > window.innerHeight)"
-              " return {error: 'titik di luar viewport terlihat — scroll dulu'};"
+              " return {error: 'point outside the visible viewport — scroll first'};"
               " return {x: Math.round(ox + p.x), y: Math.round(oy + p.y)}; })()"
               % (argv[2], OFFSET_JS))
         v = run(js)
@@ -106,12 +113,13 @@ def main(argv):
         print(json.dumps(v, ensure_ascii=False))
         return 0
     else:
-        print(__doc__.split("Pakai:")[0].strip())
-        print("Pakai: cdp_point.py \"<css-selector>\" | --expr \"<js {x,y}>\" | --eval \"<js>\"")
+        print(__doc__.split("Usage:")[0].strip())
+        print("Usage: cdp_point.py \"<css-selector>\" | "
+              "--expr \"<js {x,y}>\" | --eval \"<js>\"")
         return 2
     if isinstance(v, dict) and "error" in v:
         print("error:", v["error"])
-        return 2 if "di luar viewport" in v["error"] else 1
+        return 2 if "outside the visible viewport" in v["error"] else 1
     print(f"{v['x']} {v['y']}")
     return 0
 

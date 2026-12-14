@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/chrome-reap-orphans.py (Fase Perbaikan W-D
-butir 25 — auto-reap renderer yatim, fail-closed).
+"""Unit tests for scripts/chrome-reap-orphans.py (Fix Phase W-D
+item 25 — auto-reap orphan renderers, fail-closed).
 
 Rules pinned here:
   - --check only reports; a surplus is "surplus-unmapped" and NO pid
