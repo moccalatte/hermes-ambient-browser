@@ -68,9 +68,11 @@ a warning, exit 0 (a hook is never blocked). The output format is
 kept (one "  CLOSE <id8> <url>" line per closed tab) so the hook that
 counts them keeps working.
 """
+import fcntl
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -80,7 +82,7 @@ KEEP_FILE = os.path.expanduser("~/.config/browser-tools/keep-tabs.txt")
 STATE_FILE = os.path.join(BASE, "ambient-browser-tab.json")
 LOCK_DIR = os.path.expanduser("~/workspace/d44-browser-lock")
 NEWTAB_PREFIX = "chrome://newtab"
-VERSION = "2.5"
+VERSION = "2.6"
 
 
 def get(path):
@@ -135,16 +137,98 @@ def _registry():
     owner, a non-blank tab cannot be told apart from a user tab.
     """
     state = _load_json_file(STATE_FILE)
-    if state is None:
+    if not isinstance(state, dict):
         return None
     tabs = state.get("tabs") or {}
     seen = state.get("seen") or {}
+    attribution = state.get("attribution") or {}
     own_live, dead_owner = set(), set()
     for pid, tid in tabs.items():
         (own_live if _pid_alive(pid) else dead_owner).add(tid)
     for tid, pid in seen.items():
         (own_live if _pid_alive(pid) else dead_owner).add(tid)
+    # v2.6: full attribution records written by every tab creator
+    # (MCP, plugin, probe) before navigation: {tid: {pid, session,
+    # ts, url, source}}. Same close rule as tabs/seen: only a dead
+    # owner makes a tab closable; a live owner protects it.
+    for tid, rec in attribution.items():
+        pid = rec.get("pid") if isinstance(rec, dict) else None
+        (own_live if _pid_alive(pid) else dead_owner).add(tid)
+    # A tab recorded by a live owner anywhere wins over a stale
+    # dead-owner record elsewhere (never close a live session's tab).
+    dead_owner -= own_live
     return own_live, dead_owner
+
+
+def _prune_registry(live_ids):
+    """Drop registry records ONLY for tabs no longer in CDP.
+
+    v2.6: attribution for a live tab is never pruned, even when its
+    owner pid is dead — that record is the orphan marker the close
+    rule needs. Corrupt/missing STATE -> no write at all (fail-safe).
+    Runs under the same flock the MCP server uses for STATE writes.
+    Returns the number of records dropped, or -1 when skipped.
+    """
+    try:
+        fd = os.open(os.path.join(BASE, "ambient-browser-tab.lock"),
+                     os.O_CREAT | os.O_RDWR, 0o600)
+    except Exception:
+        return -1
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        state = _load_json_file(STATE_FILE)
+        if not isinstance(state, dict):
+            return -1
+        before = json.dumps(state, sort_keys=True)
+        state["tabs"] = {p: t for p, t in (state.get("tabs") or {}).items()
+                         if t in live_ids}
+        state["seen"] = {t: p for t, p in (state.get("seen") or {}).items()
+                         if t in live_ids}
+        state["attribution"] = {
+            t: r for t, r in (state.get("attribution") or {}).items()
+            if t in live_ids}
+        state["created"] = [t for t in (state.get("created") or [])
+                            if t in live_ids]
+        if json.dumps(state, sort_keys=True) == before:
+            return 0
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(state))
+        os.replace(tmp, STATE_FILE)
+        return 1
+    except Exception:
+        return -1
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+
+
+def _snapshot_unattributed(pages, kept):
+    """Snapshot + report unattributed tabs (never auto-close them).
+
+    Written at most once per hour (same filename overwritten) so the
+    pre-turn hook cannot spam snapshots. Returns the path or None.
+    """
+    unattributed = [u for u, why in kept
+                    if why.startswith("unattributed")]
+    if len(unattributed) <= 5:
+        return None
+    try:
+        snap_dir = os.path.join(BASE, "chrome-cleanup-snapshots")
+        os.makedirs(snap_dir, exist_ok=True)
+        path = os.path.join(
+            snap_dir,
+            time.strftime("unattributed-%Y%m%d-%H.json"))
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                       "total_pages": len(pages),
+                       "unattributed": unattributed}, f, indent=1)
+        return path
+    except Exception:
+        return None
 
 
 def _lock_allows():
@@ -265,6 +349,20 @@ def main():
     print(f"closed ({len(closed)}):")
     for tid8, u in closed:
         print("  CLOSE", tid8, u[:110])
+    # v2.6 early alarm + unattributed snapshot/report (never closes
+    # unattributed tabs; chrome-health.sh logs this line).
+    unattributed = sum(1 for _u, why in kept
+                       if why.startswith("unattributed"))
+    if len(pages) > 8 or unattributed > 5:
+        print(f"ALARM tabs={len(pages)} unattributed={unattributed} "
+              f"(thresholds: total>8 or unattributed>5)")
+    if not dry:
+        snap = _snapshot_unattributed(pages, kept)
+        if snap:
+            print(f"unattributed snapshot: {snap}")
+        live_ids = {t.get("id") for t in pages} - {
+            t.get("id") for t in to_close}
+        _prune_registry(live_ids)
     return 0
 
 

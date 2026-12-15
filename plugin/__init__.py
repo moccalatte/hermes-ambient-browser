@@ -41,6 +41,11 @@ raises into the agent turn.
 from __future__ import annotations
 
 import base64
+import contextlib
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import logging
@@ -117,29 +122,21 @@ def _close_target(tid: str) -> bool:
 
 
 def _trim_excess_tabs() -> None:
+    """Early alarm only — NEVER closes tabs.
+
+    The old trim closed the oldest non-keep tabs past a threshold,
+    including unattributed ones that may be the user's own tabs.
+    The close rule everywhere is now: only proven dead-owner tabs
+    and spare about:blank tabs close (clear-tabs.py); excess tabs
+    are reported, not closed.
+    """
     try:
         pages = _list_pages()
-        if len(pages) <= TRIM_THRESHOLD:
-            return
-        pats = _keep_patterns()
-        working = {t.get("id") for t in pages[-KEEP_NEWEST:]}
-        closed = 0
-        for t in pages:
-            if len(pages) - closed <= TRIM_THRESHOLD:
-                break
-            tid = t.get("id")
-            url = t.get("url", "")
-            if tid in working:
-                continue
-            if any(p in url for p in pats):
-                continue
-            if _close_target(tid):
-                closed += 1
-                _log(f"trim closed tab {url[:100]}")
-        if closed:
-            _log(f"trim: closed {closed} tabs (was {len(pages)})")
+        if len(pages) > 8:
+            _log(f"ALARM tabs={len(pages)} (threshold total>8); "
+                 f"not closing unattributed tabs")
     except Exception as e:
-        _log(f"trim failed: {e}")
+        _log(f"trim alarm failed: {e}")
 
 
 def _close_all_non_keep() -> None:
@@ -338,73 +335,190 @@ def _new_tab(url: str = "about:blank") -> dict:
 
 
 # ------------------------------------------------------------- managed tab
+def _state_corrupt() -> bool:
+    """STATE exists but is not a parseable dict: never overwrite it."""
+    try:
+        if not STATE_FILE.exists():
+            return False
+        return not isinstance(json.loads(STATE_FILE.read_text()), dict)
+    except Exception:
+        return True
+
+
+@contextlib.contextmanager
+def _state_lock():
+    """Same flock the MCP server uses for STATE read/modify/write."""
+    BASE.mkdir(parents=True, exist_ok=True)
+    fd = os.open(BASE / "ambient-browser-tab.lock",
+                 os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        os.close(fd)
+
+
 def _load_state() -> dict:
     try:
         if STATE_FILE.exists():
             return json.loads(STATE_FILE.read_text())
     except Exception:
         pass
-    return {"managed": None, "created": []}
+    return {"managed": None, "created": [], "tabs": {}, "seen": {}}
 
 
 def _save_state(state: dict) -> None:
     try:
+        if _state_corrupt():
+            _log("STATE corrupt — refusing to overwrite the registry")
+            return
         BASE.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(state))
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(STATE_FILE)
     except Exception:
         pass
 
 
+def _record_attribution(state: dict, tid, url: str, source: str) -> None:
+    """Full attribution, written before navigation (tab is blank)."""
+    if not tid:
+        return
+    attribution = state.setdefault("attribution", {})
+    if tid not in attribution:
+        attribution[tid] = {
+            "pid": str(os.getpid()),
+            "session": (os.environ.get("HERMES_SESSION_ID")
+                        or os.environ.get("AMBIENT_BROWSER_SESSION")
+                        or str(os.getpid())),
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "url": url or "about:blank",
+            "source": source,
+        }
+
+
+def _pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
 def _managed_tab() -> dict:
-    """The agent's ONE tab: reuse it across calls, create it if missing."""
-    state = _load_state()
-    pages = _list_pages()
-    by_id = {t.get("id"): t for t in pages}
-    mid = state.get("managed")
-    if mid and mid in by_id:
-        return by_id[mid]
-    tab = _new_tab("about:blank")
-    state["managed"] = tab.get("id")
-    state.setdefault("created", [])
-    if tab.get("id") not in state["created"]:
-        state["created"].append(tab.get("id"))
-    _save_state(state)
-    return tab
+    """The agent's ONE tab: reuse it across calls, create it if missing.
+
+    Creation records full attribution (tabs/seen/attribution) under
+    the shared state lock BEFORE any navigation, so the tab is
+    never observable without an owner.
+    """
+    with _state_lock():
+        state = _load_state()
+        pages = _list_pages()
+        by_id = {t.get("id"): t for t in pages}
+        mid = state.get("managed")
+        if mid and mid in by_id:
+            return by_id[mid]
+        if _state_corrupt():
+            raise RuntimeError(
+                "tab registry STATE is corrupt; refusing to create "
+                "an unattributed tab")
+        tab = _new_tab("about:blank")
+        tid = tab.get("id")
+        pid = str(os.getpid())
+        state["managed"] = tid
+        state.setdefault("created", [])
+        if tid not in state["created"]:
+            state["created"].append(tid)
+        state.setdefault("tabs", {})[pid] = tid
+        state.setdefault("seen", {})[tid] = pid
+        _record_attribution(state, tid, "about:blank", "plugin-managed-tab")
+        _save_state(state)
+        return tab
 
 
 def _tidy_tabs() -> int:
-    """Close agent-created tabs except the managed one + spare blanks.
+    """Close only proven dead-owner tabs + spare about:blank tabs.
 
-    Never touches your own tabs: only ids recorded in STATE (created by
-    these tools) and surplus about:blank tabs. Keep-list matches spared.
+    Same close rule as clear-tabs.py: keep-list, the managed tab,
+    live-owner tabs, the last tab, and unattributed tabs (which may
+    be the user's) are never closed. Registry records are pruned
+    only for tabs already gone from CDP; attribution for a live tab
+    is never dropped, even when its owner pid is dead.
     """
     try:
-        state = _load_state()
-        managed = state.get("managed")
-        created = set(state.get("created") or [])
-        pats = _keep_patterns()
-        pages = _list_pages()
-        live = {t.get("id") for t in pages}
-        closed = 0
-        blanks = [t for t in pages if t.get("url") in ("about:blank", "chrome://newtab/")]
-        for t in pages:
-            tid = t.get("id")
-            url = t.get("url", "")
-            if tid == managed:
-                continue
-            if any(p in url for p in pats):
-                continue
-            is_agent = tid in created
-            is_spare_blank = url in ("about:blank", "chrome://newtab/") and len(blanks) - closed > 1
-            if is_agent or is_spare_blank:
-                if _close_target(tid):
-                    closed += 1
-        # prune dead ids from state
-        state["created"] = [i for i in created if i in live and i != managed]
-        if managed and managed in live and managed not in state["created"]:
-            state["created"].append(managed)
-        _save_state(state)
-        return closed
+        with _state_lock():
+            if _state_corrupt():
+                _log("tidy skipped: STATE corrupt (fail-safe, close 0)")
+                return 0
+            state = _load_state()
+            managed = state.get("managed")
+            created = set(state.get("created") or [])
+            pats = _keep_patterns()
+            pages = _list_pages()
+            live = {t.get("id") for t in pages}
+            owner_of = {}
+            for pid, tid in (state.get("tabs") or {}).items():
+                owner_of[tid] = pid
+            for tid, pid in (state.get("seen") or {}).items():
+                owner_of.setdefault(tid, pid)
+            for tid, rec in (state.get("attribution") or {}).items():
+                if isinstance(rec, dict):
+                    owner_of.setdefault(tid, rec.get("pid"))
+            live_owned = {tid for tid, pid in owner_of.items()
+                          if _pid_alive(pid)}
+            closed = 0
+            for t in pages:
+                tid = t.get("id")
+                url = t.get("url", "")
+                if tid == managed or tid in live_owned:
+                    continue
+                if url.startswith("chrome://newtab"):
+                    continue
+                if any(p in url for p in pats):
+                    continue
+                owner = owner_of.get(tid)
+                is_dead_owner = owner is not None and not _pid_alive(owner)
+                # Same as clear-tabs.py: a blank tab closes while
+                # it is not the last page tab (guard below).
+                is_spare_blank = url == "about:blank"
+                if (is_dead_owner or is_spare_blank) \
+                        and len(pages) - closed > 1:
+                    if _close_target(tid):
+                        closed += 1
+                        live.discard(tid)
+            # Prune ONLY records whose tab is gone from CDP.
+            state["created"] = [i for i in created if i in live]
+            if managed and managed in live \
+                    and managed not in state["created"]:
+                state["created"].append(managed)
+            state["tabs"] = {p: t for p, t in
+                             (state.get("tabs") or {}).items()
+                             if t in live}
+            state["seen"] = {t: p for t, p in
+                             (state.get("seen") or {}).items()
+                             if t in live}
+            state["attribution"] = {
+                t: r for t, r in (state.get("attribution") or {}).items()
+                if t in live}
+            _save_state(state)
+            return closed
     except Exception as e:
         _log(f"tidy failed: {e}")
         return 0

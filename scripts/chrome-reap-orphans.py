@@ -40,6 +40,7 @@ Run: python3 scripts/chrome-reap-orphans.py --check
 """
 import argparse
 import base64
+import fcntl
 import json
 import os
 import secrets
@@ -293,6 +294,44 @@ def fetch_census():
     return pages, sysinfo, ps_procs
 
 
+def _record_probe_attribution(tab_id):
+    """Attribution record for the probe tab (best-effort, flocked).
+
+    Corrupt STATE is never overwritten. The record is pruned by
+    clear-tabs/MCP tidy once the tab is gone from CDP.
+    """
+    base = Path.home() / ".local" / "share" / "browser-tools"
+    state_file = base / "ambient-browser-tab.json"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        fd = os.open(base / "ambient-browser-tab.lock",
+                     os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            state = {}
+            if state_file.exists():
+                state = json.loads(state_file.read_text())
+                if not isinstance(state, dict):
+                    return
+            pid = str(os.getpid())
+            state.setdefault("seen", {})[tab_id] = pid
+            state.setdefault("attribution", {})[tab_id] = {
+                "pid": pid,
+                "session": os.environ.get("HERMES_SESSION_ID") or pid,
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "url": "about:blank",
+                "source": "chrome-reap-orphans-probe",
+            }
+            tmp = state_file.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(state))
+            tmp.replace(state_file)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+    except Exception:
+        pass
+
+
 def probe_map():
     """EXPERIMENTAL (Phase 2 validation): read the renderer<->tab map
     from chrome://process-internals in the script's own tab (created,
@@ -309,13 +348,24 @@ def probe_map():
         result["unknown"] = renderers
         version = _get_json("/json/version")
         ws_url = version["webSocketDebuggerUrl"]
-        # Open its own probe tab via /json/new, navigate, read, close.
-        with urllib.request.urlopen(
-                CDP + "/json/new?chrome://process-internals/",
-                timeout=10) as r:
-            tab = json.load(r)
+        # Open its own probe tab blank, record attribution BEFORE
+        # navigating (so a crash leaves a dead-owner record that
+        # clear-tabs may close, never an unattributed tab), then
+        # navigate, read, close.
+        req = urllib.request.Request(CDP + "/json/new?about:blank",
+                                     method="PUT")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                tab = json.load(r)
+        except urllib.error.HTTPError:
+            with urllib.request.urlopen(
+                    CDP + "/json/new?about:blank", timeout=10) as r:
+                tab = json.load(r)
         tab_ws = tab["webSocketDebuggerUrl"]
         tab_id = tab["id"]
+        _record_probe_attribution(tab_id)
+        _cdp_call(tab_ws, "Page.navigate",
+                  {"url": "chrome://process-internals/"}, timeout=10.0)
         try:
             time.sleep(3.0)
             _cdp_call(tab_ws, "Page.enable")

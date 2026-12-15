@@ -397,7 +397,7 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 # LinkedIn D40 click guard (v1.5.0, mandate Dre 2026-12-13): LinkedIn is
 # READ-ONLY for Mayo — no post, no comment/reply, no DM, no share/repost,
@@ -996,10 +996,52 @@ def _load_state() -> dict:
     return {"managed": None, "created": [], "tabs": {}, "seen": {}}
 
 
+def _state_corrupt() -> bool:
+    """True when STATE exists but cannot be parsed as a dict.
+
+    A corrupt registry must never be overwritten with a fresh empty
+    one: that would erase every attribution record and make live
+    agent tabs unattributed (and therefore immortal) at once.
+    """
+    try:
+        if not STATE_FILE.exists():
+            return False
+        return not isinstance(json.loads(STATE_FILE.read_text()), dict)
+    except Exception:
+        return True
+
+
+def _record_attribution(state: dict, tid, url: str, source: str) -> None:
+    """Full attribution record for a tab this process created/claimed.
+
+    Written before navigation (the tab still shows about:blank), so
+    the tab is never observable without an owner. Records are pruned
+    only once the tab is gone from CDP (see _tidy_tabs).
+    """
+    if not tid:
+        return
+    attribution = state.setdefault("attribution", {})
+    if tid not in attribution:
+        attribution[tid] = {
+            "pid": str(os.getpid()),
+            "session": (os.environ.get("HERMES_SESSION_ID")
+                        or os.environ.get("AMBIENT_BROWSER_SESSION")
+                        or str(os.getpid())),
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "url": url or "about:blank",
+            "source": source,
+        }
+
+
 def _save_state(state: dict) -> None:
     try:
+        if _state_corrupt():
+            _log("STATE corrupt — refusing to overwrite the registry")
+            return
         BASE.mkdir(parents=True, exist_ok=True)
-        STATE_FILE.write_text(json.dumps(state))
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(STATE_FILE)
     except Exception:
         pass
 
@@ -1471,6 +1513,10 @@ def _managed_tab() -> dict:
             # tid == own the branch above already logged it.)
             _log(f"own tab {tid} from STATE gone from /json/list "
                  f"(no close logged; creating replacement)")
+        if _state_corrupt():
+            raise RuntimeError(
+                "tab registry STATE is corrupt; refusing to create "
+                "an unattributed tab")
         tab = _new_tab("about:blank")
         tid = tab.get("id")
         tabs[pid] = tid
@@ -1478,6 +1524,9 @@ def _managed_tab() -> dict:
         state.setdefault("created", [])
         if tid not in state["created"]:
             state["created"].append(tid)
+        seen = state.setdefault("seen", {})
+        seen[tid] = pid
+        _record_attribution(state, tid, "about:blank", "mcp-managed-tab")
         _save_state(state)
         _PROC["own_tab"] = tid
         if tid not in _PROC["created_here"]:
@@ -1646,6 +1695,8 @@ def _tidy_tabs() -> int:
                             own, bool(_PROC.get("clicked")),
                             openers_known):
                         seen[tid] = my_pid
+                        _record_attribution(state, tid, url,
+                                            "mcp-claimed-child")
                         # v1.4.4: record the proven opener-link at claim
                         # time — the live opener is the proof, and it
                         # vanishes the moment the opener tab closes.
@@ -1760,6 +1811,9 @@ def _tidy_tabs() -> int:
                 state.get("opener_links") or {}, set(live))
             state["tabs"] = tabs_map
             state["seen"] = seen
+            state["attribution"] = {
+                t: r for t, r in (state.get("attribution") or {}).items()
+                if t in live}
             state["created"] = [i for i in created
                                 if i in live and i != legacy_managed]
             if legacy_managed and legacy_managed in live \
