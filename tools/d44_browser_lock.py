@@ -9,7 +9,7 @@ releases it when its turn ends:
   (see d44/coord/browser-lock-protocol.md).
 * MCP servers (ambient-browser-mcp.py): acquire inside _handle on the
   first driving tools/call, release on browser_done / server exit /
-  30 min idle — see mcp-lock-integration.md. This is what binds the
+  idle timeout — see mcp-lock-integration.md. This is what binds the
   goal-continuation worker and the scheduler: they drive through MCP
   like everyone else, so an MCP-side lock binds them with no core,
   config, or hook change.
@@ -30,14 +30,18 @@ Stale rule (D43, kept): a lock is stale when its holder process is
 dead AND the lock is older than the dead-grace (300 s), OR when the
 holder has no pid and the lock is older than 120 min.
 
-Idle rule (Phase 3, 2026-12-12): an MCP holder heartbeats holder.txt
-(mtime = last driving call, see touch()). A live MCP holder whose
-heartbeat is older than idle_stale_s (default 1800 s) is idle, not
-driving, and may be taken over — before this, a live-but-idle
-gateway MCP held the lock forever (12.9 h, Phase 0). Non-MCP holders
-(CLI builders holding by hand) keep the never-yank rule: they have
-no heartbeat, so age proves nothing about their turn. Every
-takeover is logged by the caller.
+Idle rule (Phase 3, 2026-12-12; tightened 2026-12-15): an MCP holder
+heartbeats holder.txt (mtime = last driving call, see touch(); the MCP
+server also touches during a long call, so an actively-driving holder's
+heartbeat never ages). A live MCP holder whose heartbeat is older than
+idle_stale_s (default 180 s) is idle, not driving, and may be taken
+over — before this, a live-but-idle gateway MCP held the lock forever
+(12.9 h, Phase 0), and at the old 1800 s default a leftover server that
+had made one call still blocked every new session for half an hour
+(2026-12-15: a fresh session burned 2x120 s on 'browser busy').
+Non-MCP holders (CLI builders holding by hand) keep the never-yank
+rule: they have no heartbeat, so age proves nothing about their turn.
+Every takeover is logged by the caller.
 
 Fail-closed: if the lock dir cannot be read/written at all (FS error),
 acquire() returns ok=False with reason "lock_unavailable" and the
@@ -59,7 +63,7 @@ from datetime import datetime, timezone
 DEFAULT_LOCK_DIR = "/home/morph/workspace/d44-browser-lock"
 STALE_AGE_S = 7200          # 120 min (D43 protocol)
 DEAD_GRACE_S = 300          # 5 min grace after holder death
-IDLE_STALE_S = 1800         # MCP heartbeat older than this = idle
+IDLE_STALE_S = 180          # MCP heartbeat older than this = idle
 PID_RE = re.compile(r"\bpid=(\d+)\b")
 
 
@@ -115,6 +119,32 @@ def holder_pid(holder: str | None) -> int | None:
     return int(m.group(1)) if m else None
 
 
+TS_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\b")
+
+
+def describe_holder(holder: str | None, age_s: float | None = None) -> str:
+    """Human rendering of a holder line for busy messages.
+
+    The raw line carries a UTC timestamp; agents reading it in a
+    UTC+7 session misreported 05:03Z as '05:03 WIB' (2026-12-15).
+    Render the claim time in local time with its zone name, plus
+    heartbeat age when known, so nobody has to convert by eye.
+    Never raises; falls back to the raw line."""
+    if not holder:
+        return "unknown holder"
+    out = holder
+    m = TS_RE.search(holder)
+    if m:
+        dt = _parse_utc(m.group(1))
+        if dt is not None:
+            local = dt.astimezone()  # system local zone
+            out = (f"{holder} (claimed {local.strftime('%H:%M:%S %Z')}"
+                   f" local time)")
+    if age_s is not None:
+        out += f", last activity {max(0, int(age_s))}s ago"
+    return out
+
+
 def is_stale(lock_dir: str, holder: str | None = None,
              stale_age_s: int = STALE_AGE_S,
              dead_grace_s: int = DEAD_GRACE_S,
@@ -150,6 +180,7 @@ def status(lock_dir: str = DEFAULT_LOCK_DIR,
     age = _holder_age_s(lock_dir)
     return {"held": True, "holder": holder, "age_s": age,
             "pid": holder_pid(holder),
+            "holder_desc": describe_holder(holder, age),
             "stale": is_stale(lock_dir, holder,
                               idle_stale_s=idle_stale_s)}
 

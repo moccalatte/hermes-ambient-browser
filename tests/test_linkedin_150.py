@@ -28,7 +28,7 @@ LI = "https://www.linkedin.com/feed/"
 
 class GuardTest(unittest.TestCase):
     def test_version(self):
-        self.assertEqual(m.VERSION, "1.5.1")
+        self.assertEqual(m.VERSION, "1.5.2")
 
     def test_connect_blocked(self):
         for label in ("Invite Budi to connect", "Connect",

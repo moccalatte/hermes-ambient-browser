@@ -397,7 +397,17 @@ BLOCKED_NAV_PATTERNS = (
     r"(^|\.)reddit\.com/message",
     r"(^|\.)threads\.com/.*/messages",
 )
-VERSION = "1.5.1"
+VERSION = "1.5.2"
+# v1.5.2 (2026-12-15, mandate Dre): browser-lock fail-fast. A busy lock
+# used to burn the full 120 s wait before refusing, and the 30 min idle
+# rule let a leftover MCP server block new sessions long after its last
+# call (a fresh webapp session lost 2x120 s to 'browser busy'). Now:
+# busy refuses after a 5 s grace (AMBIENT_LOCK_WAIT_S), an MCP holder
+# idle >180 s (AMBIENT_LOCK_IDLE_S) is taken over / self-releases, the
+# holder heartbeats during long calls so active driving is never
+# stolen, a stolen lock is detected on the next call instead of
+# driving unlocked, and the busy message renders the claim time in
+# local time (UTC in the raw holder line was misread as WIB).
 
 # LinkedIn D40 click guard (v1.5.0, mandate Dre 2026-12-13): LinkedIn is
 # READ-ONLY for Mayo — no post, no comment/reply, no DM, no share/repost,
@@ -593,8 +603,8 @@ def _log(msg: str) -> None:
 # tools are refused with 'd44 lock module missing' — never drive without
 # a lock. Lock dir: /home/morph/workspace/d44-browser-lock
 # (env D44_LOCK_DIR overrides it, for tests).
-D44_LOCK_IDLE_S = max(5, _env_int("AMBIENT_LOCK_IDLE_S", 1800))  # idle -> release/takeover
-D44_LOCK_WAIT_S = 120           # max wait for a busy lock before refusing
+D44_LOCK_IDLE_S = max(30, _env_int("AMBIENT_LOCK_IDLE_S", 180))  # idle -> release/takeover
+D44_LOCK_WAIT_S = max(0, _env_int("AMBIENT_LOCK_WAIT_S", 5))  # busy grace, then fail fast
 
 
 def _load_d44_lock():
@@ -627,9 +637,27 @@ def _d44_lock_dir() -> str:
                           "/home/morph/workspace/d44-browser-lock")
 
 
+def _d44_still_ours() -> bool:
+    """True when holder.txt still names this process. A lock taken over
+    while we were idle (or released externally) must not leave us
+    driving unlocked on a stale lock_held flag — the next call
+    re-acquires instead. Modules without status() (old stand-ins)
+    keep the previous trust-the-flag behaviour."""
+    status = getattr(_D44_LOCK, "status", None)
+    if status is None:
+        return True
+    try:
+        st = status(_d44_lock_dir())
+    except Exception:
+        return True  # unreadable: fail-closed acquire path decides
+    return (bool(st.get("held")) and st.get("pid") == os.getpid()
+            and (st.get("holder") or "").split(None, 1)[0:1] == ["mcp"])
+
+
 def _d44_ensure_lock() -> tuple[bool, dict]:
-    """Acquire the D44 turn lock if not held (wait <=120 s). A held lock
-    idle for >30 min since the last driving call is released first.
+    """Acquire the D44 turn lock if not held (busy: fail fast after a
+    short grace, never burn minutes). A held lock idle past
+    D44_LOCK_IDLE_S since the last driving call is released first.
     Returns (ok, info); on failure info carries reason/holder."""
     if _D44_LOCK is None:
         return False, {"reason": "d44 lock module missing",
@@ -637,18 +665,21 @@ def _d44_ensure_lock() -> tuple[bool, dict]:
     if _PROC.get("lock_held"):
         if time.time() - float(_PROC.get("lock_last_used") or 0) > D44_LOCK_IDLE_S:
             _d44_release_lock()
-            _log("d44 lock idle-released (>30 min without a driving call)")
-        else:
+            _log(f"d44 lock idle-released (>{D44_LOCK_IDLE_S}s without a driving call)")
+        elif _d44_still_ours():
             return True, {"holder": "self"}
+        else:
+            _PROC["lock_held"] = False
+            _log("d44 lock was taken over while idle; re-acquiring")
     try:
         ok, info = _D44_LOCK.acquire(
             "mcp", note="mcp-server", lock_dir=_d44_lock_dir(),
-            wait_s=D44_LOCK_WAIT_S, poll_s=5,
+            wait_s=D44_LOCK_WAIT_S, poll_s=0.5,
             idle_stale_s=D44_LOCK_IDLE_S)
     except TypeError:  # older lock module without idle takeover
         ok, info = _D44_LOCK.acquire("mcp", note="mcp-server",
                                      lock_dir=_d44_lock_dir(),
-                                     wait_s=D44_LOCK_WAIT_S, poll_s=5)
+                                     wait_s=D44_LOCK_WAIT_S, poll_s=0.5)
     if ok:
         _PROC["lock_held"] = True
         _PROC["lock_last_used"] = time.time()
@@ -711,12 +742,16 @@ def _d44_start_idle_watcher() -> None:
 
     def _watch():
         while True:
-            time.sleep(max(1.0, min(60.0, D44_LOCK_IDLE_S / 4)))
+            time.sleep(max(1.0, min(30.0, D44_LOCK_IDLE_S / 4)))
             try:
-                if (_PROC.get("lock_held")
-                        and not _PROC.get("in_call")
-                        and time.time() - float(
-                            _PROC.get("lock_last_used") or 0)
+                if not _PROC.get("lock_held"):
+                    continue
+                if _PROC.get("in_call"):
+                    # Heartbeat during a long driving call: an actively
+                    # driving holder must never look idle and be stolen.
+                    _d44_touch()
+                elif (time.time() - float(
+                        _PROC.get("lock_last_used") or 0)
                         > D44_LOCK_IDLE_S):
                     _d44_release_lock()
                     _log("d44 lock idle-released by background timer "
@@ -6283,13 +6318,21 @@ def _handle(msg: dict):
         _log(f"tools/call {name} {json.dumps(args)[:200]}")
         # v1.3.6 (D44): one browser-driving session at a time. Every
         # browser_* tool except the read-only browser_list_tabs must
-        # hold the D44 turn lock first (wait <=120 s, then refuse with
-        # 'browser busy' naming the holder). Fail-closed when the lock
+        # hold the D44 turn lock first (v1.5.2: busy fails fast after
+        # a short grace, refusing with 'browser busy' naming the
+        # holder in local time). Fail-closed when the lock
         # module is missing — never drive without a lock.
         if name.startswith("browser_") and name != "browser_list_tabs":
             ok, info = _d44_ensure_lock()
             if not ok:
                 holder = info.get("holder") or "unknown holder"
+                describe = getattr(_D44_LOCK, "describe_holder", None)
+                if describe is not None:
+                    try:
+                        holder = describe(info.get("holder"),
+                                          info.get("age_s"))
+                    except Exception:
+                        pass
                 return _result(msg_id, {"content": [{"type": "text", "text": json.dumps(
                     _fail(f"browser busy: {info.get('reason')}: held by {holder} — retry in a later turn"),
                     ensure_ascii=False)}], "isError": True})

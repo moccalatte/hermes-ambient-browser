@@ -239,7 +239,7 @@ class TestRegistration(unittest.TestCase):
         self.assertIn("browser_cdp_click", names)
 
     def test_version_is_142(self):
-        self.assertEqual(m.VERSION, "1.5.1")
+        self.assertEqual(m.VERSION, "1.5.2")
 
 
 if __name__ == "__main__":
